@@ -96,3 +96,84 @@ public sealed class PlaybackReportRequest
     [JsonPropertyName("notes")]
     public string? Notes { get; set; }
 }
+
+public sealed class StartBroadcastCommandPayload
+{
+    [JsonPropertyName("broadcastId")]
+    public Guid BroadcastId { get; set; }
+
+    [JsonPropertyName("scheduleId")]
+    public Guid ScheduleId { get; set; }
+
+    [JsonPropertyName("timeSlotId")]
+    public Guid TimeSlotId { get; set; }
+
+    [JsonPropertyName("facilityId")]
+    public Guid FacilityId { get; set; }
+
+    [JsonPropertyName("broadcastCode")]
+    public string BroadcastCode { get; set; } = string.Empty;
+
+    [JsonPropertyName("broadcastName")]
+    public string BroadcastName { get; set; } = string.Empty;
+
+    [JsonPropertyName("mediaId")]
+    public Guid? MediaId { get; set; }
+
+    [JsonPropertyName("mediaType")]
+    public string? MediaType { get; set; }
+
+    [JsonPropertyName("streamType")]
+    public string? StreamType { get; set; }
+
+    [JsonPropertyName("mediaUrl")]
+    public string? MediaUrl { get; set; }
+
+    [JsonPropertyName("durationSeconds")]
+    public int DurationSeconds { get; set; }
+
+    [JsonPropertyName("checksum")]
+    public string? Checksum { get; set; }
+
+    [JsonPropertyName("playlistId")]
+    public Guid? PlaylistId { get; set; }
+
+    [JsonPropertyName("playMode")]
+    public string? PlayMode { get; set; }
+
+    [JsonPropertyName("playlistItems")]
+    public List<PlaylistItemPayload>? PlaylistItems { get; set; }
+
+    [JsonPropertyName("occurrenceKey")]
+    public string OccurrenceKey { get; set; } = string.Empty;
+
+    [JsonPropertyName("sentAt")]
+    public DateTimeOffset SentAt { get; set; } = DateTimeOffset.UtcNow;
+}
+
+public sealed class PlaylistItemPayload
+{
+    [JsonPropertyName("mediaId")]
+    public Guid MediaId { get; set; }
+
+    [JsonPropertyName("mediaName")]
+    public string MediaName { get; set; } = string.Empty;
+
+    [JsonPropertyName("mediaType")]
+    public string MediaType { get; set; } = "Video";
+
+    [JsonPropertyName("streamType")]
+    public string StreamType { get; set; } = "HLS";
+
+    [JsonPropertyName("mediaUrl")]
+    public string MediaUrl { get; set; } = string.Empty;
+
+    [JsonPropertyName("displayOrder")]
+    public int DisplayOrder { get; set; }
+
+    [JsonPropertyName("durationSeconds")]
+    public int DurationSeconds { get; set; }
+
+    [JsonPropertyName("checksum")]
+    public string? Checksum { get; set; }
+}
