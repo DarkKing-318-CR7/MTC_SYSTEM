@@ -27,8 +27,13 @@ public sealed class DeviceService : IDeviceService
     };
 
     private readonly MyDbContext _context;
+    private readonly ILogger<DeviceService>? _logger;
 
-    public DeviceService(MyDbContext context) => _context = context;
+    public DeviceService(MyDbContext context, ILogger<DeviceService>? logger = null)
+    {
+        _context = context;
+        _logger = logger;
+    }
 
     public async Task<IReadOnlyList<DeviceResponse>> GetAllAsync(
         UserScopeContext context,
@@ -70,9 +75,13 @@ public sealed class DeviceService : IDeviceService
                 (x.IpAddress != null && x.IpAddress.ToLower().Contains(keyword)));
         }
 
-        return await Project(query)
+        var devices = await Project(query)
             .OrderBy(x => x.DeviceName)
             .ToListAsync(cancellationToken);
+
+        await PopulateCurrentPlaybackAsync(devices, cancellationToken);
+
+        return devices;
     }
 
     public async Task<DeviceResponse> GetByIdAsync(Guid id, UserScopeContext context, CancellationToken cancellationToken)
@@ -85,7 +94,22 @@ public sealed class DeviceService : IDeviceService
 
         var result = await Project(_context.Devices.AsNoTracking().Where(x => x.Id == id && !x.IsDeleted))
             .FirstOrDefaultAsync(cancellationToken);
+
+        if (result != null)
+        {
+            await PopulateCurrentPlaybackAsync(new[] { result }, cancellationToken);
+        }
+
         return result!;
+    }
+
+    public async Task<DeviceCurrentPlaybackResponse?> GetCurrentPlaybackAsync(
+        Guid id,
+        UserScopeContext context,
+        CancellationToken cancellationToken)
+    {
+        var device = await GetByIdAsync(id, context, cancellationToken);
+        return device.CurrentPlayback;
     }
 
     public async Task<IReadOnlyList<DeviceMapItemResponse>> GetMapAsync(
@@ -423,4 +447,119 @@ public sealed class DeviceService : IDeviceService
             IsActivated = x.IsActivated,
             ActivatedAt = x.ActivatedAt
         });
+
+    private async Task PopulateCurrentPlaybackAsync(
+        IReadOnlyList<DeviceResponse> devices,
+        CancellationToken cancellationToken)
+    {
+        if (devices.Count == 0) return;
+
+        var deviceIds = devices.Select(d => d.Id).ToList();
+
+        // 1. Single batch query joining DevicePlayHistory with Broadcast
+        var activeHistories = await (
+            from hist in _context.DevicePlayHistories.AsNoTracking()
+            where !hist.IsDeleted && deviceIds.Contains(hist.DeviceId) && hist.PlayResult == "Đang phát" && hist.EndedAt == null
+            join brd in _context.Broadcasts.AsNoTracking() on hist.BroadcastId equals brd.Id into brdGroup
+            from brd in brdGroup.DefaultIfEmpty()
+            select new
+            {
+                hist.Id,
+                hist.DeviceId,
+                hist.BroadcastId,
+                hist.BroadcastScheduleId,
+                hist.StartedAt,
+                hist.CreatedAt,
+                hist.PlayResult,
+                BroadcastCode = brd != null ? brd.BroadcastCode : string.Empty,
+                BroadcastName = brd == null ? "Bản tin không còn tồn tại"
+                              : brd.IsDeleted ? "Bản tin không còn tồn tại"
+                              : brd.BroadcastName,
+                BroadcastIsDeleted = brd == null || brd.IsDeleted
+            }
+        )
+        .OrderByDescending(x => x.StartedAt)
+        .ThenByDescending(x => x.CreatedAt)
+        .ToListAsync(cancellationToken);
+
+        // 2. Query time slots for active schedules to calculate ExpectedEndAt (batch)
+        var scheduleIds = activeHistories
+            .Where(h => h.BroadcastScheduleId.HasValue)
+            .Select(h => h.BroadcastScheduleId!.Value)
+            .Distinct()
+            .ToList();
+
+        var timeSlots = scheduleIds.Count > 0
+            ? await _context.BroadcastTimeSlots
+                .AsNoTracking()
+                .Where(ts => !ts.IsDeleted && scheduleIds.Contains(ts.BroadcastScheduleId))
+                .ToListAsync(cancellationToken)
+            : new List<BroadcastTimeSlot>();
+
+        var timeSlotsBySchedule = timeSlots
+            .GroupBy(ts => ts.BroadcastScheduleId)
+            .ToDictionary(g => g.Key, g => g.ToList());
+
+        // 3. Group histories by DeviceId in memory (no N+1)
+        var historiesByDevice = activeHistories
+            .GroupBy(h => h.DeviceId)
+            .ToDictionary(g => g.Key, g => g.ToList());
+
+        // 4. Map to each device
+        foreach (var device in devices)
+        {
+            var histories = historiesByDevice.TryGetValue(device.Id, out var list) ? list : null;
+            bool isPlaying = string.Equals(device.PlayStatus, "Đang phát bản tin", StringComparison.OrdinalIgnoreCase);
+
+            if (histories == null || histories.Count == 0)
+            {
+                device.CurrentPlayback = null;
+                device.PlaybackConsistency = isPlaying ? "StatusWithoutHistory" : "Consistent";
+            }
+            else
+            {
+                var latest = histories[0];
+
+                DateTimeOffset? expectedEndAt = null;
+                if (latest.BroadcastScheduleId.HasValue &&
+                    timeSlotsBySchedule.TryGetValue(latest.BroadcastScheduleId.Value, out var slots) &&
+                    slots.Count == 1) // Only calculate if exactly 1 time slot exists; return null if multiple to avoid arbitrary choice
+                {
+                    var slot = slots[0];
+                    if (slot.DurationSeconds > 0)
+                    {
+                        expectedEndAt = latest.StartedAt.AddSeconds(slot.DurationSeconds);
+                    }
+                    else if (slot.EndTime > slot.StartTime)
+                    {
+                        var slotDuration = (slot.EndTime - slot.StartTime).TotalSeconds;
+                        if (slotDuration > 0)
+                            expectedEndAt = latest.StartedAt.AddSeconds(slotDuration);
+                    }
+                }
+
+                device.CurrentPlayback = new DeviceCurrentPlaybackResponse
+                {
+                    BroadcastId = latest.BroadcastId,
+                    BroadcastCode = latest.BroadcastCode,
+                    BroadcastName = latest.BroadcastName,
+                    BroadcastScheduleId = latest.BroadcastScheduleId,
+                    StartedAt = latest.StartedAt,
+                    ExpectedEndAt = expectedEndAt,
+                    PlayResult = latest.PlayResult
+                };
+
+                if (histories.Count > 1)
+                {
+                    device.PlaybackConsistency = "MultipleActiveHistories";
+                    _logger?.LogWarning("Device {DeviceId} ({DeviceCode}) has {Count} active play histories in PlayResult='Đang phát'. Setting PlaybackConsistency=MultipleActiveHistories.",
+                        device.Id, device.DeviceCode, histories.Count);
+                }
+                else
+                {
+                    device.PlaybackConsistency = isPlaying ? "Consistent" : "HistoryWithoutStatus";
+                }
+            }
+        }
+    }
 }

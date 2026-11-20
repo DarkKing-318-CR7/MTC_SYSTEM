@@ -24,7 +24,9 @@ public sealed class DevicePlayHistoryService : IDevicePlayHistoryService
 
         var query = from hist in _context.DevicePlayHistories.AsNoTracking().Where(x => !x.IsDeleted)
                     join dev in _context.Devices.AsNoTracking().Where(x => !x.IsDeleted) on hist.DeviceId equals dev.Id
-                    select new { hist, dev };
+                    join brd in _context.Broadcasts.AsNoTracking().Where(x => !x.IsDeleted) on hist.BroadcastId equals brd.Id into brdGroup
+                    from brd in brdGroup.DefaultIfEmpty()
+                    select new { hist, dev, brd };
 
         if (!context.IsSystemAdministrator)
         {
@@ -46,7 +48,11 @@ public sealed class DevicePlayHistoryService : IDevicePlayHistoryService
             {
                 Id = x.hist.Id,
                 DeviceId = x.hist.DeviceId,
+                DeviceCode = x.dev.DeviceCode,
+                DeviceName = x.dev.DeviceName,
                 BroadcastId = x.hist.BroadcastId,
+                BroadcastCode = x.brd != null ? x.brd.BroadcastCode : string.Empty,
+                BroadcastName = x.brd != null ? x.brd.BroadcastName : "Bản tin không còn tồn tại",
                 BroadcastScheduleId = x.hist.BroadcastScheduleId,
                 StartedAt = x.hist.StartedAt,
                 EndedAt = x.hist.EndedAt,
@@ -62,7 +68,9 @@ public sealed class DevicePlayHistoryService : IDevicePlayHistoryService
     {
         var item = await (from hist in _context.DevicePlayHistories.AsNoTracking().Where(x => x.Id == id && !x.IsDeleted)
                           join dev in _context.Devices.AsNoTracking().Where(x => !x.IsDeleted) on hist.DeviceId equals dev.Id
-                          select new { hist, dev })
+                          join brd in _context.Broadcasts.AsNoTracking().Where(x => !x.IsDeleted) on hist.BroadcastId equals brd.Id into brdGroup
+                          from brd in brdGroup.DefaultIfEmpty()
+                          select new { hist, dev, brd })
                           .FirstOrDefaultAsync(cancellationToken)
                           ?? throw DeviceModuleException.NotFound("Không tìm thấy lịch sử phát của thiết bị.");
 
@@ -72,7 +80,11 @@ public sealed class DevicePlayHistoryService : IDevicePlayHistoryService
         {
             Id = item.hist.Id,
             DeviceId = item.hist.DeviceId,
+            DeviceCode = item.dev.DeviceCode,
+            DeviceName = item.dev.DeviceName,
             BroadcastId = item.hist.BroadcastId,
+            BroadcastCode = item.brd != null ? item.brd.BroadcastCode : string.Empty,
+            BroadcastName = item.brd != null ? item.brd.BroadcastName : "Bản tin không còn tồn tại",
             BroadcastScheduleId = item.hist.BroadcastScheduleId,
             StartedAt = item.hist.StartedAt,
             EndedAt = item.hist.EndedAt,

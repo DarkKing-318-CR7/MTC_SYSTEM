@@ -142,22 +142,18 @@ public sealed class BroadcastRealtimeDispatcher : IBroadcastRealtimeDispatcher
             }
             else
             {
-                bool isVideoOrHls = candidateMedia.FileType.Equals("Video", StringComparison.OrdinalIgnoreCase) || candidateMedia.HlsStatus != "NotRequired";
-                if (isVideoOrHls)
+                if (candidateMedia.HlsStatus == "Ready")
                 {
-                    if (candidateMedia.HlsStatus == "Ready")
-                    {
-                        media = candidateMedia;
-                        mediaType = candidateMedia.FileType;
-                        streamType = "HLS";
-                        mediaUrl = $"/api/media/{candidateMedia.Id}/hls/index.m3u8";
-                        durationSeconds = candidateMedia.DurationSeconds > 0 ? candidateMedia.DurationSeconds : 30;
-                    }
-                    else
-                    {
-                        _logger.LogWarning("Broadcast {BroadcastId} references video media {MediaId} with HlsStatus '{HlsStatus}' (not Ready). Skipping dispatch.",
-                            broadcast.Id, candidateMedia.Id, candidateMedia.HlsStatus);
-                    }
+                    media = candidateMedia;
+                    mediaType = candidateMedia.FileType;
+                    streamType = "HLS";
+                    mediaUrl = $"/api/media/{candidateMedia.Id}/hls/index.m3u8";
+                    durationSeconds = candidateMedia.DurationSeconds > 0 ? candidateMedia.DurationSeconds : 30;
+                }
+                else if (candidateMedia.HlsStatus == "Pending" || candidateMedia.HlsStatus == "Processing" || candidateMedia.HlsStatus == "Failed")
+                {
+                    _logger.LogWarning("Broadcast {BroadcastId} references media {MediaId} with incomplete HlsStatus '{HlsStatus}'. Skipping dispatch.",
+                        broadcast.Id, candidateMedia.Id, candidateMedia.HlsStatus);
                 }
                 else
                 {
@@ -225,17 +221,16 @@ public sealed class BroadcastRealtimeDispatcher : IBroadcastRealtimeDispatcher
 
                         string itemStreamType;
                         string itemUrl;
-                        bool isVideoOrHls = itemMedia.FileType.Equals("Video", StringComparison.OrdinalIgnoreCase) || itemMedia.HlsStatus != "NotRequired";
-                        if (isVideoOrHls)
+                        if (itemMedia.HlsStatus == "Ready")
                         {
-                            if (itemMedia.HlsStatus != "Ready")
-                            {
-                                _logger.LogWarning("PlaylistItem {ItemId} in Playlist {PlaylistId} video media {MediaId} has HlsStatus '{HlsStatus}'. Skipping item.",
-                                    item.Id, playlist.Id, itemMedia.Id, itemMedia.HlsStatus);
-                                continue;
-                            }
                             itemStreamType = "HLS";
                             itemUrl = $"/api/media/{itemMedia.Id}/hls/index.m3u8";
+                        }
+                        else if (itemMedia.HlsStatus == "Pending" || itemMedia.HlsStatus == "Processing" || itemMedia.HlsStatus == "Failed")
+                        {
+                            _logger.LogWarning("PlaylistItem {ItemId} in Playlist {PlaylistId} media {MediaId} has incomplete HlsStatus '{HlsStatus}'. Skipping item.",
+                                item.Id, playlist.Id, itemMedia.Id, itemMedia.HlsStatus);
+                            continue;
                         }
                         else if (!string.IsNullOrWhiteSpace(itemMedia.Url))
                         {
