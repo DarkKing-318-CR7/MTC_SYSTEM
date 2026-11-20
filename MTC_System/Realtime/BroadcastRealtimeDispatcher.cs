@@ -274,15 +274,12 @@ public sealed class BroadcastRealtimeDispatcher : IBroadcastRealtimeDispatcher
 
                     if (playlistItemsPayload.Count > 0)
                     {
+                        var firstItem = playlistItemsPayload[0];
                         durationSeconds = calculatedTotalDuration;
                         media = firstValidMedia;
-                        mediaType = firstValidMedia?.FileType ?? "Playlist";
-                        streamType = (firstValidMedia?.FileType.Equals("Video", StringComparison.OrdinalIgnoreCase) == true && firstValidMedia?.HlsStatus == "Ready") ? "HLS" : "Stream";
-                        mediaUrl = !string.IsNullOrWhiteSpace(firstValidMedia?.Url)
-                            ? firstValidMedia.Url
-                            : ((firstValidMedia?.FileType.Equals("Video", StringComparison.OrdinalIgnoreCase) == true && firstValidMedia?.HlsStatus == "Ready")
-                                ? $"/api/media/{firstValidMedia.Id}/hls/index.m3u8"
-                                : $"/api/media/{firstValidMedia?.Id}/stream");
+                        mediaType = firstItem.MediaType;
+                        streamType = firstItem.StreamType;
+                        mediaUrl = firstItem.MediaUrl;
                     }
                     else
                     {
