@@ -38,39 +38,106 @@ public sealed class MediaController : ControllerBase
     }
 
     [HttpGet("{id:guid}/hls/index.m3u8")]
-    [Authorize(Roles = "ADMINISTRATOR,CREATOR,APPROVER")]
+    [Authorize(AuthenticationSchemes = $"{JwtBearerDefaults.AuthenticationScheme},DeviceBearer")]
     public async Task<IActionResult> GetHlsPlaylist(Guid id, CancellationToken cancellationToken)
     {
-        var media = await GetPlayableHlsMediaAsync(id, cancellationToken);
-        if (media is null) return NotFound();
-        var playlistPath = ResolveHlsPath(media, "index.m3u8");
+        var (media, errorResult) = await GetPlayableHlsMediaAsync(id, cancellationToken);
+        if (errorResult != null) return errorResult;
+        var playlistPath = ResolveHlsPath(media!, "index.m3u8");
         return System.IO.File.Exists(playlistPath)
             ? PhysicalFile(playlistPath, "application/vnd.apple.mpegurl")
-            : NotFound();
+            : NotFound(ApiResponse<string>.Fail("Tệp playlist HLS không tồn tại trên máy chủ lưu trữ."));
     }
 
     [HttpGet("{id:guid}/hls/{segmentName}")]
-    [Authorize(Roles = "ADMINISTRATOR,CREATOR,APPROVER")]
+    [Authorize(AuthenticationSchemes = $"{JwtBearerDefaults.AuthenticationScheme},DeviceBearer")]
     public async Task<IActionResult> GetHlsSegment(Guid id, string segmentName, CancellationToken cancellationToken)
     {
-        if (!HlsSegmentName.IsMatch(segmentName)) return NotFound();
-        var media = await GetPlayableHlsMediaAsync(id, cancellationToken);
-        if (media is null) return NotFound();
-        var segmentPath = ResolveHlsPath(media, segmentName);
+        if (!HlsSegmentName.IsMatch(segmentName)) return NotFound(ApiResponse<string>.Fail("Tên segment không hợp lệ."));
+        var (media, errorResult) = await GetPlayableHlsMediaAsync(id, cancellationToken);
+        if (errorResult != null) return errorResult;
+        var segmentPath = ResolveHlsPath(media!, segmentName);
         return System.IO.File.Exists(segmentPath)
             ? PhysicalFile(segmentPath, "video/mp2t", enableRangeProcessing: true)
-            : NotFound();
+            : NotFound(ApiResponse<string>.Fail("Tệp segment HLS không tồn tại trên máy chủ lưu trữ."));
     }
 
-    private async Task<Media?> GetPlayableHlsMediaAsync(Guid id, CancellationToken cancellationToken)
+    private async Task<(Media? Media, IActionResult? ErrorResult)> GetPlayableHlsMediaAsync(Guid id, CancellationToken cancellationToken)
     {
-        if (!TryGetScope(out var organizationId, out var facilityId)) return null;
         var media = await _context.Media.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id && !x.IsDeleted, cancellationToken);
-        if (media is null || media.HlsStatus != "Ready" || media.ApprovalStatus != "\u0110\u00e3 duy\u1ec7t") return null;
-        if (media.OrganizationId != organizationId ||
-            (!await _service.CanAccessFacilityAsync(organizationId, facilityId, media.FacilityId, cancellationToken) &&
-             !await HasValidShareGrantAsync(media, organizationId, facilityId, cancellationToken))) return null;
-        return media;
+        if (media is null)
+            return (null, NotFound(ApiResponse<string>.Fail("Không tìm thấy tệp media.")));
+
+        var tokenVersionClaim = User.FindFirstValue("token_version");
+        if (!string.IsNullOrEmpty(tokenVersionClaim))
+        {
+            // Thiết bị (DeviceBearer JWT)
+            var deviceIdClaim = User.FindFirstValue(ClaimTypes.NameIdentifier);
+            if (!Guid.TryParse(deviceIdClaim, out var deviceId))
+                return (null, Forbid());
+
+            var device = await _context.Devices.AsNoTracking().FirstOrDefaultAsync(d => d.Id == deviceId && !d.IsDeleted, cancellationToken);
+            if (device is null || !device.ActiveStatus || !device.IsActivated)
+                return (null, Forbid());
+
+            if (device.OrganizationId != media.OrganizationId)
+                return (null, Forbid());
+
+            // Phân cấp cơ sở hoặc được gán broadcast chứa media (hoặc playlist chứa media)
+            bool canAccessHierarchy = await _service.CanAccessFacilityAsync(device.OrganizationId, media.FacilityId, device.FacilityId, cancellationToken);
+            if (!canAccessHierarchy)
+            {
+                bool isAssigned = await _context.BroadcastDevices
+                    .AsNoTracking()
+                    .Where(bd => bd.DeviceId == device.Id && !bd.IsDeleted)
+                    .Join(_context.BroadcastSchedules.Where(s => !s.IsDeleted),
+                        bd => bd.BroadcastScheduleId,
+                        s => s.Id,
+                        (bd, s) => s.BroadcastId)
+                    .Join(_context.Broadcasts.Where(b => !b.IsDeleted),
+                        broadcastId => broadcastId,
+                        b => b.Id,
+                        (broadcastId, b) => b)
+                    .AnyAsync(b => b.MediaId == media.Id ||
+                        (_context.PlaylistItems.Any(pi => pi.PlaylistId == b.PlaylistId && pi.MediaId == media.Id && !pi.IsDeleted)),
+                        cancellationToken);
+
+                if (!isAssigned)
+                    return (null, Forbid());
+            }
+
+            if (media.ApprovalStatus != "\u0110\u00e3 duy\u1ec7t")
+                return (null, Forbid());
+
+            if (media.HlsStatus != "Ready")
+                return (null, NotFound(ApiResponse<string>.Fail("Nội dung HLS chưa sẵn sàng.")));
+
+            return (media, null);
+        }
+        else
+        {
+            // Người dùng hệ thống (User JWT)
+            if (!User.IsInRole("ADMINISTRATOR") && !User.IsInRole("CREATOR") && !User.IsInRole("APPROVER"))
+                return (null, Forbid());
+
+            if (!TryGetScope(out var organizationId, out var facilityId))
+                return (null, Forbid());
+
+            if (media.OrganizationId != organizationId)
+                return (null, Forbid());
+
+            if (!await _service.CanAccessFacilityAsync(organizationId, facilityId, media.FacilityId, cancellationToken) &&
+                !await HasValidShareGrantAsync(media, organizationId, facilityId, cancellationToken))
+                return (null, Forbid());
+
+            if (media.ApprovalStatus != "\u0110\u00e3 duy\u1ec7t")
+                return (null, Forbid());
+
+            if (media.HlsStatus != "Ready")
+                return (null, NotFound(ApiResponse<string>.Fail("Nội dung HLS chưa sẵn sàng.")));
+
+            return (media, null);
+        }
     }
 
     private string ResolveHlsPath(Media media, string fileName)

@@ -8,6 +8,7 @@ using Microsoft.Extensions.DependencyInjection;
 using MTC_System.Common;
 using MTC_System.Data;
 using MTC_System.DTOs;
+using MTC_System.Realtime;
 using MTC_System.Services;
 using MTC_System.Services.Interfaces;
 
@@ -465,6 +466,17 @@ namespace MTC_System.Controllers
             var res = await _broadcastService.DeleteScheduleAsync(scheduleId);
             if (!res.Success) return BadRequest(res);
             return Ok(res);
+        }
+
+        /// <summary>
+        /// Kích hoạt điều phối bản tin ngay lập tức tới các thiết bị trực tuyến
+        /// </summary>
+        [HttpPost("{id}/dispatch")]
+        [Authorize(Roles = "ADMINISTRATOR,CREATOR,IT")]
+        public async Task<IActionResult> DispatchNow(Guid id, [FromServices] IBroadcastRealtimeDispatcher dispatcher, CancellationToken cancellationToken)
+        {
+            var count = await dispatcher.DispatchBroadcastToDevicesAsync(id, cancellationToken: cancellationToken);
+            return Ok(ApiResponse<object>.Ok(new { dispatchedCount = count }, $"Đã điều phối bản tin tới {count} thiết bị."));
         }
     }
 }

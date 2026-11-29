@@ -41,6 +41,14 @@ public sealed class DevicesController : ControllerBase
         return Ok(ApiResponse<DeviceResponse>.Ok(data));
     }
 
+    [HttpGet("{id:guid}/current-playback")]
+    public async Task<ActionResult<ApiResponse<DeviceCurrentPlaybackResponse?>>> GetCurrentPlayback(Guid id, CancellationToken cancellationToken)
+    {
+        var scope = User.GetUserScope();
+        var data = await _service.GetCurrentPlaybackAsync(id, scope, cancellationToken);
+        return Ok(ApiResponse<DeviceCurrentPlaybackResponse?>.Ok(data));
+    }
+
     [HttpGet("map")]
     public async Task<ActionResult<ApiResponse<IReadOnlyList<DeviceMapItemResponse>>>> GetMap(
         [FromQuery] Guid? organizationId,
