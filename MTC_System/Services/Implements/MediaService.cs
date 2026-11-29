@@ -4,6 +4,7 @@ using MTC_System.Data;
 using MTC_System.DTOs.Media;
 using MTC_System.Models;
 using MTC_System.Services.Interfaces;
+using MTC_System.Services.Notifications;
 
 namespace MTC_System.Services.Implements;
 
@@ -13,8 +14,13 @@ public sealed class MediaService : IMediaService
     private const string Approved = "Đã duyệt";
     private const string Rejected = "Từ chối duyệt";
     private readonly MyDbContext _db;
+    private readonly INotificationService _notifications;
 
-    public MediaService(MyDbContext db) => _db = db;
+    public MediaService(MyDbContext db, INotificationService notifications)
+    {
+        _db = db;
+        _notifications = notifications;
+    }
 
     public async Task<bool> CanAccessFacilityAsync(Guid organizationId, Guid? rootFacilityId, Guid targetFacilityId, CancellationToken cancellationToken)
     {
@@ -66,13 +72,15 @@ public sealed class MediaService : IMediaService
         };
         _db.Media.Add(media);
         await _db.SaveChangesAsync(cancellationToken);
+        var creatorName = await _db.Users.AsNoTracking().Where(x => x.Id == userId).Select(x => x.FullName).FirstOrDefaultAsync(cancellationToken) ?? userId.ToString();
+        await _notifications.EmitAsync("NTF-02", new Dictionary<string, string> { ["MediaName"] = media.MediaName, ["ActorName"] = creatorName }, organizationId, facilityId, cancellationToken: cancellationToken);
         return (await MapManyAsync(new[] { media }, organizationId, cancellationToken))[0];
     }
 
     public async Task<MediaResponse> UpdateAsync(Guid id, UpdateMediaRequest request, Guid organizationId, Guid? facilityId, Guid userId, CancellationToken cancellationToken)
     {
         var facilityScope = await ResolveFacilityScopeAsync(organizationId, facilityId, cancellationToken);
-        var media = await Scope(_db.Media.Where(x => x.Id == id && !x.IsDeleted), organizationId, facilityScope)
+        var media = await Scope(_db.Media.AsNoTracking().Where(x => x.Id == id && !x.IsDeleted), organizationId, facilityScope)
             .SingleOrDefaultAsync(cancellationToken)
             ?? throw Error(StatusCodes.Status404NotFound, "Không tìm thấy media.");
         if (media.ApprovalStatus != Pending)
@@ -92,20 +100,6 @@ public sealed class MediaService : IMediaService
         var sourceUrl = sourceType == MediaSourceMethod.UrlDownload ? request.SourceUrl!.Trim() : null;
         var url = sourceType == MediaSourceMethod.StreamUrl ? request.Url!.Trim() : null;
         var frequencyHz = sourceType == MediaSourceMethod.FrequencyChannel ? request.FrequencyHz : null;
-        var changed = await Scope(_db.Media.Where(x => x.Id == id && !x.IsDeleted && x.ApprovalStatus == Pending), organizationId, facilityScope)
-            .ExecuteUpdateAsync(updates => updates
-                .SetProperty(x => x.MediaName, mediaName)
-                .SetProperty(x => x.FileType, fileType)
-                .SetProperty(x => x.SourceUrl, sourceUrl)
-                .SetProperty(x => x.Url, url)
-                .SetProperty(x => x.FrequencyHz, frequencyHz)
-                .SetProperty(x => x.CategoryId, request.CategoryId)
-                .SetProperty(x => x.FacilityId, request.FacilityId)
-                .SetProperty(x => x.UpdatedAt, now)
-                .SetProperty(x => x.UpdatedBy, userId), cancellationToken);
-        if (changed != 1)
-            throw Error(StatusCodes.Status409Conflict, "Media đã được duyệt hoặc không còn chờ duyệt.");
-
         media.MediaName = mediaName;
         media.FileType = fileType;
         media.SourceUrl = sourceUrl;
@@ -115,6 +109,7 @@ public sealed class MediaService : IMediaService
         media.FacilityId = request.FacilityId;
         media.UpdatedAt = now;
         media.UpdatedBy = userId;
+        await _db.SaveChangesAsync(cancellationToken);
         return (await MapManyAsync(new[] { media }, organizationId, cancellationToken))[0];
     }
 
@@ -142,19 +137,6 @@ public sealed class MediaService : IMediaService
             throw Error(StatusCodes.Status403Forbidden, "Người tạo media không được tự duyệt hoặc từ chối media của mình.");
 
         var now = DateTimeOffset.UtcNow;
-        var changed = await Scope(_db.Media.Where(x => x.Id == id && !x.IsDeleted && x.ApprovalStatus == Pending), organizationId, facilityScope)
-            .ExecuteUpdateAsync(updates => updates
-                .SetProperty(x => x.ApprovalStatus, approve ? Approved : Rejected)
-                .SetProperty(x => x.RejectionReason, approve ? null : reason)
-                .SetProperty(x => x.ApprovedBy, approve ? checkerId : (Guid?)null)
-                .SetProperty(x => x.ApprovedAt, approve ? now : (DateTimeOffset?)null)
-                .SetProperty(x => x.RejectedAt, approve ? null : now.UtcDateTime)
-                .SetProperty(x => x.RejectedBy, approve ? null : checkerId)
-                .SetProperty(x => x.UpdatedAt, now)
-                .SetProperty(x => x.UpdatedBy, checkerId), cancellationToken);
-        if (changed != 1)
-            throw Error(StatusCodes.Status409Conflict, "Media đã được xử lý hoặc không còn chờ duyệt.");
-
         media.ApprovalStatus = approve ? Approved : Rejected;
         media.RejectionReason = approve ? null : reason;
         media.ApprovedBy = approve ? checkerId : null;
@@ -163,6 +145,14 @@ public sealed class MediaService : IMediaService
         media.RejectedBy = approve ? null : checkerId;
         media.UpdatedAt = now;
         media.UpdatedBy = checkerId;
+        await _db.SaveChangesAsync(cancellationToken);
+        var actorName = await _db.Users.AsNoTracking().Where(x => x.Id == checkerId).Select(x => x.FullName).FirstOrDefaultAsync(cancellationToken) ?? checkerId.ToString();
+        if (media.CreatedBy.HasValue)
+        {
+            var type = approve ? "NTF-01" : "NTF-03";
+            var values = new Dictionary<string, string> { ["MediaName"] = media.MediaName, ["ActorName"] = actorName, ["Reason"] = reason ?? string.Empty };
+            await _notifications.EmitAsync(type, values, organizationId, facilityId, media.CreatedBy, cancellationToken);
+        }
         return (await MapManyAsync(new[] { media }, organizationId, cancellationToken))[0];
     }
 

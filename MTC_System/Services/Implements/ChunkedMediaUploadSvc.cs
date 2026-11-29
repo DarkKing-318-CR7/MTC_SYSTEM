@@ -8,6 +8,7 @@ using MTC_System.Data;
 using MTC_System.DTOs.MediaUpload;
 using MTC_System.Models;
 using MTC_System.Services.Interfaces;
+using MTC_System.Services.Notifications;
 
 namespace MTC_System.Services.Implements;
 
@@ -31,11 +32,13 @@ public sealed class ChunkedMediaUploadSvc : IChunkedMediaUploadSvc
     private readonly int _chunkSize;
     private readonly TimeSpan _sessionLifetime;
     private readonly ILogger<ChunkedMediaUploadSvc> _logger;
+    private readonly INotificationService _notifications;
 
-    public ChunkedMediaUploadSvc(MyDbContext db, IConfiguration configuration, IWebHostEnvironment environment, ILogger<ChunkedMediaUploadSvc> logger)
+    public ChunkedMediaUploadSvc(MyDbContext db, IConfiguration configuration, IWebHostEnvironment environment, ILogger<ChunkedMediaUploadSvc> logger, INotificationService notifications)
     {
         _db = db;
         _logger = logger;
+        _notifications = notifications;
         _storageRoot = MediaStoragePathResolver.ResolveStorageRoot(configuration, environment);
 
         _chunkSize = int.TryParse(configuration["MediaUpload:ChunkSizeBytes"], out var configuredChunkSize)
@@ -269,6 +272,12 @@ public sealed class ChunkedMediaUploadSvc : IChunkedMediaUploadSvc
                 session.FailedReason = null;
                 await _db.SaveChangesAsync(cancellationToken);
                 await transaction.CommitAsync(cancellationToken);
+                try
+                {
+                    var actorName = await _db.Users.AsNoTracking().Where(x => x.Id == session.CreatedBy).Select(x => x.FullName).FirstOrDefaultAsync(cancellationToken) ?? (session.CreatedBy?.ToString() ?? "Người dùng");
+                    await _notifications.EmitAsync("NTF-02", new Dictionary<string, string> { ["MediaName"] = media.MediaName, ["ActorName"] = actorName }, metadata.OrganizationId, metadata.FacilityId, cancellationToken: cancellationToken);
+                }
+                catch (Exception ex) { _logger.LogWarning(ex, "Unable to create NTF-02 for uploaded media {MediaId}", media.Id); }
                 TryDeleteDirectory(directory);
                 return new CompleteMediaUploadResponseDto { MediaId = mediaId, FileSize = session.ExpectedFileSize, ChecksumMd5 = md5, ChecksumSha256 = sha256 };
             }

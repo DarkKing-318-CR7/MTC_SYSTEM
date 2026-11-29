@@ -16,6 +16,8 @@ namespace MTC_System.DTOs.Subscriptions
 
         public string Status { get; set; } = string.Empty;
 
+        public bool AutoRenew { get; set; }
+
         public int? CustomStorageGB { get; set; }
 
         public int? CustomMaxDevices { get; set; }

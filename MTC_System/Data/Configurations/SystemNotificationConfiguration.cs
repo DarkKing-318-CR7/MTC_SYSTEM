@@ -38,6 +38,15 @@ namespace MTC_System.Data.Configurations
                    .HasForeignKey(n => n.TargetUserId)
                    .OnDelete(DeleteBehavior.Restrict)
                    .IsRequired(false);
+
+            // Cấu hình các cột
+            builder.Property(n => n.DeliveryChannel)
+                   .IsRequired()
+                   .HasMaxLength(20)
+                   .HasDefaultValue("InApp");
+
+            builder.Property(n => n.DeliveryError)
+                .HasMaxLength(1000);
         }
     }
 }

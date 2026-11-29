@@ -17,6 +17,8 @@ namespace MTC_System.DTOs.Subscriptions
         [StringLength(50)]
         public string Status { get; set; } = "Đang hoạt động";
 
+        public bool? AutoRenew { get; set; }
+
         [Range(0, int.MaxValue)]
         public int? CustomStorageGB { get; set; }
 

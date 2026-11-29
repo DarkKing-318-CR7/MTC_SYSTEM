@@ -110,6 +110,19 @@ public class DeviceResponse
     public DateTimeOffset? LastOnlineAt { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset? UpdatedAt { get; set; }
+    public DeviceCurrentPlaybackResponse? CurrentPlayback { get; set; }
+    public string PlaybackConsistency { get; set; } = "Consistent";
+}
+
+public sealed class DeviceCurrentPlaybackResponse
+{
+    public Guid BroadcastId { get; set; }
+    public string BroadcastCode { get; set; } = string.Empty;
+    public string BroadcastName { get; set; } = string.Empty;
+    public Guid? BroadcastScheduleId { get; set; }
+    public DateTimeOffset StartedAt { get; set; }
+    public DateTimeOffset? ExpectedEndAt { get; set; }
+    public string PlayResult { get; set; } = "Đang phát";
 }
 
 public sealed class DeviceMapItemResponse

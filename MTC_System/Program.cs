@@ -13,8 +13,18 @@ using MTC_System.Services;
 using MTC_System.Services.Implementations;
 using MTC_System.Services.Implements;
 using MTC_System.Services.Interfaces;
+using MTC_System.Services.BackgroundJobs;
+using MTC_System.Services.Notifications;
 
 var builder = WebApplication.CreateBuilder(args);
+
+builder.Services.AddHttpContextAccessor();
+builder.Services.AddSingleton<AuditLogInterceptor>();
+builder.Services.AddScoped<INotificationService, NotificationService>();
+builder.Services.AddScoped<IEmailService, EmailService>();
+builder.Services.AddHostedService<ScheduledEmailWorker>();
+builder.Services.AddHostedService<ScheduledInAppNotificationWorker>();
+builder.Services.AddHostedService<SystemMaintenanceBackgroundService>();
 
 var certPath = Path.Combine(
     builder.Environment.ContentRootPath,
@@ -68,9 +78,11 @@ builder.Services.Configure<ApiBehaviorOptions>(options =>
 
 // 2. PostgreSQL DbContext
 var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");
-builder.Services.AddDbContext<MyDbContext>(options =>
+
+builder.Services.AddDbContext<MyDbContext>((services, options) =>
 {
-    options.UseNpgsql(connectionString);
+    options.UseNpgsql(connectionString)
+        .AddInterceptors(services.GetRequiredService<AuditLogInterceptor>());
 });
 
 // 3. Đăng ký Cấu hình JWT Authentication
@@ -274,6 +286,11 @@ app.UseExceptionHandler(errorApp =>
     errorApp.Run(async context =>
     {
         var exception = context.Features.Get<IExceptionHandlerFeature>()?.Error;
+        if (exception != null)
+        {
+            app.Logger.LogError(exception, "Unhandled exception occurred during request {Path}: {Message}", context.Request.Path, exception.Message);
+        }
+
         var statusCode = exception switch
         {
             DeviceModuleException deviceException => deviceException.StatusCode,
@@ -287,7 +304,9 @@ app.UseExceptionHandler(errorApp =>
             DeviceModuleException deviceException => deviceException.Message,
             MediaModuleException mediaException => mediaException.Message,
             DbUpdateException => "Dữ liệu xung đột với ràng buộc của cơ sở dữ liệu.",
-            _ => "Đã xảy ra lỗi trong quá trình xử lý yêu cầu."
+            _ => app.Environment.IsDevelopment() && exception != null
+                ? $"[{exception.GetType().Name}] {exception.Message}"
+                : "Đã xảy ra lỗi trong quá trình xử lý yêu cầu."
         };
 
         context.Response.StatusCode = statusCode;

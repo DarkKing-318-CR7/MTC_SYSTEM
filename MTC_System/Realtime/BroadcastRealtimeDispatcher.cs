@@ -112,15 +112,66 @@ public sealed class BroadcastRealtimeDispatcher : IBroadcastRealtimeDispatcher
 
         // P1 Fix: Trích xuất thông tin nội dung Media / Playlist thật theo DEVICE_REALTIME_CONTRACT.md
         Media? media = null;
+        string? mediaType = null;
+        string? streamType = null;
+        string? mediaUrl = null;
         int durationSeconds = 0;
         Playlist? playlist = null;
-        List<object>? playlistItemsPayload = null;
+        List<PlaylistItemPayload>? playlistItemsPayload = null;
 
         if (broadcast.MediaId.HasValue)
         {
-            media = await _context.Media.AsNoTracking().FirstOrDefaultAsync(m => m.Id == broadcast.MediaId.Value && !m.IsDeleted, cancellationToken);
-            if (media?.DurationSeconds > 0)
-                durationSeconds = media.DurationSeconds;
+            var candidateMedia = await _context.Media
+                .AsNoTracking()
+                .FirstOrDefaultAsync(m => m.Id == broadcast.MediaId.Value && !m.IsDeleted, cancellationToken);
+
+            if (candidateMedia == null)
+            {
+                _logger.LogWarning("Broadcast {BroadcastId} references missing or deleted media {MediaId}. Skipping dispatch.",
+                    broadcast.Id, broadcast.MediaId.Value);
+            }
+            else if (candidateMedia.OrganizationId != broadcast.OrganizationId)
+            {
+                _logger.LogWarning("Broadcast {BroadcastId} (Org {BrdOrg}) references media {MediaId} from different org {MediaOrg}. Skipping dispatch.",
+                    broadcast.Id, broadcast.OrganizationId, candidateMedia.Id, candidateMedia.OrganizationId);
+            }
+            else if (candidateMedia.ApprovalStatus != "\u0110\u00e3 duy\u1ec7t")
+            {
+                _logger.LogWarning("Broadcast {BroadcastId} references media {MediaId} with unapproved status '{Status}'. Skipping dispatch.",
+                    broadcast.Id, candidateMedia.Id, candidateMedia.ApprovalStatus);
+            }
+            else
+            {
+                if (candidateMedia.HlsStatus == "Ready")
+                {
+                    media = candidateMedia;
+                    mediaType = candidateMedia.FileType;
+                    streamType = "HLS";
+                    mediaUrl = $"/api/media/{candidateMedia.Id}/hls/index.m3u8";
+                    durationSeconds = candidateMedia.DurationSeconds > 0 ? candidateMedia.DurationSeconds : 30;
+                }
+                else if (candidateMedia.HlsStatus == "Pending" || candidateMedia.HlsStatus == "Processing" || candidateMedia.HlsStatus == "Failed")
+                {
+                    _logger.LogWarning("Broadcast {BroadcastId} references media {MediaId} with incomplete HlsStatus '{HlsStatus}'. Skipping dispatch.",
+                        broadcast.Id, candidateMedia.Id, candidateMedia.HlsStatus);
+                }
+                else
+                {
+                    media = candidateMedia;
+                    mediaType = candidateMedia.FileType;
+                    if (!string.IsNullOrWhiteSpace(candidateMedia.Url))
+                    {
+                        streamType = "External";
+                        mediaUrl = candidateMedia.Url;
+                    }
+                    else
+                    {
+                        streamType = "Stream";
+                        mediaUrl = $"/api/media/{candidateMedia.Id}/stream";
+                    }
+                    durationSeconds = candidateMedia.DurationSeconds > 0 ? candidateMedia.DurationSeconds : 30;
+                }
+            }
         }
         else if (broadcast.PlaylistId.HasValue)
         {
@@ -140,7 +191,7 @@ public sealed class BroadcastRealtimeDispatcher : IBroadcastRealtimeDispatcher
                         .Where(m => mediaIds.Contains(m.Id) && !m.IsDeleted)
                         .ToDictionaryAsync(m => m.Id, cancellationToken);
 
-                    playlistItemsPayload = new List<object>();
+                    playlistItemsPayload = new List<PlaylistItemPayload>();
                     int calculatedTotalDuration = 0;
                     Media? firstValidMedia = null;
 
@@ -154,14 +205,48 @@ public sealed class BroadcastRealtimeDispatcher : IBroadcastRealtimeDispatcher
                             continue;
                         }
 
+                        if (itemMedia.OrganizationId != broadcast.OrganizationId)
+                        {
+                            _logger.LogWarning("PlaylistItem {ItemId} in Playlist {PlaylistId} media {MediaId} belongs to another organization. Skipping item.",
+                                item.Id, playlist.Id, itemMedia.Id);
+                            continue;
+                        }
+
+                        if (itemMedia.ApprovalStatus != "\u0110\u00e3 duy\u1ec7t")
+                        {
+                            _logger.LogWarning("PlaylistItem {ItemId} in Playlist {PlaylistId} media {MediaId} is '{Status}' (not 'Đã duyệt'). Skipping item.",
+                                item.Id, playlist.Id, itemMedia.Id, itemMedia.ApprovalStatus);
+                            continue;
+                        }
+
+                        string itemStreamType;
+                        string itemUrl;
+                        if (itemMedia.HlsStatus == "Ready")
+                        {
+                            itemStreamType = "HLS";
+                            itemUrl = $"/api/media/{itemMedia.Id}/hls/index.m3u8";
+                        }
+                        else if (itemMedia.HlsStatus == "Pending" || itemMedia.HlsStatus == "Processing" || itemMedia.HlsStatus == "Failed")
+                        {
+                            _logger.LogWarning("PlaylistItem {ItemId} in Playlist {PlaylistId} media {MediaId} has incomplete HlsStatus '{HlsStatus}'. Skipping item.",
+                                item.Id, playlist.Id, itemMedia.Id, itemMedia.HlsStatus);
+                            continue;
+                        }
+                        else if (!string.IsNullOrWhiteSpace(itemMedia.Url))
+                        {
+                            itemStreamType = "External";
+                            itemUrl = itemMedia.Url;
+                        }
+                        else
+                        {
+                            itemStreamType = "Stream";
+                            itemUrl = $"/api/media/{itemMedia.Id}/stream";
+                        }
+
                         if (firstValidMedia == null)
                         {
                             firstValidMedia = itemMedia;
                         }
-
-                        var itemUrl = !string.IsNullOrWhiteSpace(itemMedia.Url)
-                            ? itemMedia.Url
-                            : $"/api/media/{item.MediaId}/stream";
 
                         var itemDuration = item.DurationSeconds > 0
                             ? item.DurationSeconds
@@ -169,26 +254,32 @@ public sealed class BroadcastRealtimeDispatcher : IBroadcastRealtimeDispatcher
 
                         calculatedTotalDuration += itemDuration;
 
-                        playlistItemsPayload.Add(new
+                        playlistItemsPayload.Add(new PlaylistItemPayload
                         {
-                            mediaId = item.MediaId,
-                            mediaName = itemMedia.MediaName ?? "Media Item",
-                            displayOrder = item.DisplayOrder,
-                            durationSeconds = itemDuration,
-                            mediaUrl = itemUrl,
-                            checksum = itemMedia.ChecksumSha256 ?? itemMedia.ChecksumMd5
+                            MediaId = item.MediaId,
+                            MediaName = itemMedia.MediaName ?? "Media Item",
+                            MediaType = itemMedia.FileType ?? "Video",
+                            StreamType = itemStreamType,
+                            MediaUrl = itemUrl,
+                            DisplayOrder = item.DisplayOrder,
+                            DurationSeconds = itemDuration,
+                            Checksum = itemMedia.ChecksumSha256 ?? itemMedia.ChecksumMd5
                         });
                     }
 
                     if (playlistItemsPayload.Count > 0)
                     {
+                        var firstItem = playlistItemsPayload[0];
                         durationSeconds = calculatedTotalDuration;
                         media = firstValidMedia;
-
+                        mediaType = firstItem.MediaType;
+                        streamType = firstItem.StreamType;
+                        mediaUrl = firstItem.MediaUrl;
                     }
                     else
                     {
                         playlistItemsPayload = null;
+                        media = null;
                     }
                 }
             }
@@ -204,13 +295,16 @@ public sealed class BroadcastRealtimeDispatcher : IBroadcastRealtimeDispatcher
             return 0;
         }
 
-        string mediaUrl = !string.IsNullOrWhiteSpace(media?.Url)
-            ? media.Url
-            : $"/api/media/{media!.Id}/stream";
+        if (string.IsNullOrWhiteSpace(mediaUrl))
+        {
+            mediaUrl = !string.IsNullOrWhiteSpace(media?.Url)
+                ? media.Url
+                : $"/api/media/{media!.Id}/stream";
+        }
 
         if (durationSeconds <= 0)
         {
-            durationSeconds = media.DurationSeconds > 0 ? media.DurationSeconds : 30;
+            durationSeconds = media?.DurationSeconds > 0 ? media.DurationSeconds : 30;
         }
 
         foreach (var deviceId in targetDeviceIds)
@@ -280,22 +374,25 @@ public sealed class BroadcastRealtimeDispatcher : IBroadcastRealtimeDispatcher
                 CommandId = commandId,
                 DeviceId = deviceId,
                 Type = "StartBroadcast",
-                Payload = new
+                Payload = new StartBroadcastCommandPayload
                 {
-                    broadcastId = broadcast.Id,
-                    scheduleId = activeScheduleId,
-                    timeSlotId = activeTimeSlotId,
-                    facilityId = broadcast.FacilityId,
-                    broadcastCode = broadcast.BroadcastCode,
-                    broadcastName = broadcast.BroadcastName,
-                    mediaUrl = mediaUrl,
-                    durationSeconds = durationSeconds,
-                    checksum = media?.ChecksumSha256 ?? media?.ChecksumMd5,
-                    playlistId = broadcast.PlaylistId,
-                    playMode = playlist?.PlayMode ?? "Theo thứ tự",
-                    playlistItems = playlistItemsPayload,
-                    occurrenceKey = occurrenceKey,
-                    sentAt = now
+                    BroadcastId = broadcast.Id,
+                    ScheduleId = activeScheduleId,
+                    TimeSlotId = activeTimeSlotId,
+                    FacilityId = broadcast.FacilityId,
+                    BroadcastCode = broadcast.BroadcastCode,
+                    BroadcastName = broadcast.BroadcastName,
+                    MediaId = broadcast.MediaId.HasValue ? broadcast.MediaId.Value : (Guid?)null,
+                    MediaType = mediaType,
+                    StreamType = streamType,
+                    MediaUrl = mediaUrl,
+                    DurationSeconds = durationSeconds,
+                    Checksum = media?.ChecksumSha256 ?? media?.ChecksumMd5,
+                    PlaylistId = broadcast.PlaylistId,
+                    PlayMode = playlist?.PlayMode ?? "Theo thứ tự",
+                    PlaylistItems = playlistItemsPayload,
+                    OccurrenceKey = occurrenceKey,
+                    SentAt = now
                 }
             };
 
