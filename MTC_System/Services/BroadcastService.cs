@@ -11,6 +11,7 @@ using MTC_System.DTOs;
 using MTC_System.Hubs;
 using MTC_System.Models;
 using MTC_System.Realtime;
+using MTC_System.Services.Notifications;
 
 namespace MTC_System.Services
 {
@@ -27,6 +28,7 @@ namespace MTC_System.Services
         private readonly IDeviceConnectionManager? _connectionManager;
         private readonly IDeviceCommandManager? _commandManager;
         private readonly ILogger<BroadcastService>? _logger;
+        private readonly INotificationService? _notifications;
 
         public BroadcastService(
             MyDbContext context,
@@ -34,7 +36,8 @@ namespace MTC_System.Services
             IHubContext<DeviceHub>? hubContext = null,
             IDeviceConnectionManager? connectionManager = null,
             IDeviceCommandManager? commandManager = null,
-            ILogger<BroadcastService>? logger = null)
+            ILogger<BroadcastService>? logger = null,
+            INotificationService? notifications = null)
         {
             _context = context;
             _realtimeDispatcher = realtimeDispatcher;
@@ -42,6 +45,7 @@ namespace MTC_System.Services
             _connectionManager = connectionManager;
             _commandManager = commandManager;
             _logger = logger;
+            _notifications = notifications;
         }
 
         // =========================================================
@@ -676,6 +680,7 @@ namespace MTC_System.Services
 
             _context.Broadcasts.Add(broadcast);
             await _context.SaveChangesAsync();
+            await NotifyBroadcastAsync("NTF-07", broadcast, broadcast.CreatedBy);
 
             // Thực hiện ghi đè & gửi thông báo NTF-09 cho người tạo bản tin bị đè
             if (dto.Overwrite && allConflictingItems.Any())
@@ -932,6 +937,7 @@ namespace MTC_System.Services
             }
 
             await _context.SaveChangesAsync();
+            await NotifyBroadcastAsync("NTF-06", broadcast, dto.ApprovedBy);
 
             // Kích hoạt realtime dispatcher phát sóng ngay tức thì nếu là chế độ "Phát ngay sau khi phê duyệt" hoặc là bản tin ưu tiên
             if (_realtimeDispatcher != null)
@@ -992,6 +998,7 @@ namespace MTC_System.Services
             broadcast.UpdatedAt = DateTimeOffset.UtcNow;
 
             await _context.SaveChangesAsync();
+            await NotifyBroadcastAsync("NTF-08", broadcast, dto.RejectedBy);
             return await GetByIdAsync(broadcast.Id, requestingFacilityId);
         }
 
@@ -2391,6 +2398,28 @@ namespace MTC_System.Services
             }
 
             return result;
+        }
+
+        private async Task NotifyBroadcastAsync(string type, Broadcast broadcast, Guid? actorId)
+        {
+            if (_notifications is null) return;
+            try
+            {
+                var actorName = actorId.HasValue
+                    ? await _context.Users.AsNoTracking().Where(x => x.Id == actorId.Value).Select(x => x.FullName).FirstOrDefaultAsync() ?? actorId.Value.ToString()
+                    : "Người dùng";
+                var values = new Dictionary<string, string>
+                {
+                    ["BroadcastName"] = broadcast.BroadcastName,
+                    ["ActorName"] = actorName
+                };
+                await _notifications.EmitAsync(type, values, broadcast.OrganizationId, broadcast.FacilityId,
+                    type == "NTF-07" ? null : broadcast.CreatedBy);
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogWarning(ex, "Unable to create {NotificationType} for broadcast {BroadcastId}", type, broadcast.Id);
+            }
         }
     }
 }

@@ -3,16 +3,21 @@ using MTC_System.Common;
 using MTC_System.Data;
 using MTC_System.DTOs.Subscriptions;
 using MTC_System.Models;
+using MTC_System.Services.Notifications;
 
 namespace MTC_System.Services
 {
     public class SubscriptionService : ISubscriptionService
     {
         private readonly MyDbContext _context;
+        private readonly INotificationService _notifications;
+        private readonly ILogger<SubscriptionService> _logger;
 
-        public SubscriptionService(MyDbContext context)
+        public SubscriptionService(MyDbContext context, INotificationService notifications, ILogger<SubscriptionService> logger)
         {
             _context = context;
+            _notifications = notifications;
+            _logger = logger;
         }
 
         public async Task<ApiResponse<List<SubscriptionResponseDto>>> GetAllAsync()
@@ -29,6 +34,7 @@ namespace MTC_System.Services
                     StartDate = s.StartDate,
                     EndDate = s.EndDate,
                     Status = s.Status,
+                    AutoRenew = s.AutoRenew,
                     CustomStorageGB = s.CustomStorageGB,
                     CustomMaxDevices = s.CustomMaxDevices,
                     CustomDurationMonths = s.CustomDurationMonths,
@@ -58,6 +64,7 @@ namespace MTC_System.Services
                     StartDate = s.StartDate,
                     EndDate = s.EndDate,
                     Status = s.Status,
+                    AutoRenew = s.AutoRenew,
                     CustomStorageGB = s.CustomStorageGB,
                     CustomMaxDevices = s.CustomMaxDevices,
                     CustomDurationMonths = s.CustomDurationMonths,
@@ -132,6 +139,7 @@ namespace MTC_System.Services
                 StartDate = dto.StartDate.ToUniversalTime(),
                 EndDate = dto.EndDate.ToUniversalTime(),
                 Status = dto.Status,
+                AutoRenew = dto.AutoRenew,
                 CustomStorageGB = dto.CustomStorageGB,
                 CustomMaxDevices = dto.CustomMaxDevices,
                 CustomDurationMonths = dto.CustomDurationMonths,
@@ -143,6 +151,14 @@ namespace MTC_System.Services
 
             _context.Subscriptions.Add(subscription);
             await _context.SaveChangesAsync();
+
+            try
+            {
+                var orgName = await _context.Organizations.Where(o => o.Id == dto.OrganizationId).Select(o => o.OrganizationName).FirstOrDefaultAsync() ?? "Tổ chức";
+                var packageName = dto.CustomPackageName ?? await _context.Packages.Where(p => p.Id == dto.PackageId).Select(p => p.PackageName).FirstOrDefaultAsync() ?? "Gói cước";
+                await _notifications.SendEmailTemplateAsync("EML-01", dto.OrganizationId, new Dictionary<string, string> { ["OrganizationName"] = orgName, ["PackageName"] = packageName });
+            }
+            catch (Exception ex) { _logger.LogWarning(ex, "Could not send EML-01 after subscription creation {SubscriptionId}", subscription.Id); }
 
             return await GetByIdAsync(subscription.Id);
         }
@@ -159,6 +175,10 @@ namespace MTC_System.Services
                 return ApiResponse<SubscriptionResponseDto>.Fail(
                     "Không tìm thấy đăng ký");
             }
+
+            var previousPackageId = subscription.PackageId;
+            var previousEndDate = subscription.EndDate;
+            var previousAutoRenew = subscription.AutoRenew;
 
             if (await _context.SubscriptionChanges.AnyAsync(x => x.SubscriptionId == id && x.Status == "Đã đặt" && !x.IsDeleted))
                 return ApiResponse<SubscriptionResponseDto>.Fail("Thuê bao có lịch đổi gói đã đặt; hãy hủy lịch trước khi sửa");
@@ -200,6 +220,7 @@ namespace MTC_System.Services
             subscription.StartDate = dto.StartDate.ToUniversalTime();
             subscription.EndDate = dto.EndDate.ToUniversalTime();
             subscription.Status = dto.Status;
+            if (dto.AutoRenew.HasValue) subscription.AutoRenew = dto.AutoRenew.Value;
             subscription.CustomStorageGB = dto.CustomStorageGB;
             subscription.CustomMaxDevices = dto.CustomMaxDevices;
             subscription.CustomDurationMonths = dto.CustomDurationMonths;
@@ -210,6 +231,24 @@ namespace MTC_System.Services
             subscription.UpdatedAt = DateTimeOffset.UtcNow;
 
             await _context.SaveChangesAsync();
+
+            try
+            {
+                var packageName = dto.CustomPackageName ?? await _context.Packages.Where(p => p.Id == dto.PackageId).Select(p => p.PackageName).FirstOrDefaultAsync() ?? "Gói cước";
+                var values = new Dictionary<string, string> { ["PackageName"] = packageName, ["EndDate"] = dto.EndDate.ToString("dd/MM/yyyy") };
+                if (dto.EndDate > previousEndDate)
+                {
+                    var orgName = await _context.Organizations.Where(o => o.Id == subscription.OrganizationId).Select(o => o.OrganizationName).FirstOrDefaultAsync() ?? "Tổ chức";
+                    values["OrganizationName"] = orgName;
+                    await _notifications.EmitToSystemAdminsAsync("NTF-12", values, subscription.OrganizationId);
+                    await _notifications.SendEmailTemplateAsync("EML-02", subscription.OrganizationId, values);
+                }
+                if (dto.PackageId != previousPackageId)
+                    await _notifications.SendEmailTemplateAsync("EML-03", subscription.OrganizationId, values);
+                if (dto.AutoRenew.HasValue && dto.AutoRenew.Value != previousAutoRenew)
+                    await _notifications.SendEmailTemplateAsync(dto.AutoRenew.Value ? "EML-08" : "EML-07", subscription.OrganizationId, values);
+            }
+            catch (Exception ex) { _logger.LogWarning(ex, "Could not send subscription transaction email for {SubscriptionId}", subscription.Id); }
 
             return await GetByIdAsync(subscription.Id);
         }
