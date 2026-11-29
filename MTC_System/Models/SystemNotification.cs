@@ -18,6 +18,8 @@ namespace MTC_System.Models
         /// <summary>Mã loại thông báo theo SRS: NTF-01 đến NTF-14</summary>
         public string NotificationType { get; set; } = string.Empty;
 
+        public string? DeliveryError { get; set; }
+
         /// <summary>JSON chứa danh sách OrganizationId nhận (phục vụ gửi thông báo đa địa bàn - UI trang 4)</summary>
         public string? TargetOrganizationIds { get; set; }
 
@@ -29,5 +31,9 @@ namespace MTC_System.Models
         /// <summary>Thời điểm hẹn gửi (null = gửi ngay)</summary>
         public DateTimeOffset? ScheduledAt { get; set; }
         public DateTimeOffset? SentAt { get; set; }
+
+        /// <summary>Kênh gửi thông báo (InApp, Email, SMS, ...)</summary>
+        public string DeliveryChannel { get; set; } = "InApp";
+
     }
 }

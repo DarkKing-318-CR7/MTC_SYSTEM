@@ -7,13 +7,14 @@ using MTC_System.Data;
 using MTC_System.DTOs.SharedMedia;
 using MTC_System.Models;
 using MTC_System.Services.Implements;
+using MTC_System.Services.Notifications;
 
 namespace MTC_System.Controllers;
 
 [ApiController]
 [Authorize(Roles = "ADMINISTRATOR,CREATOR,APPROVER")]
 [Route("api/shared-media")]
-public sealed class SharedMediaController(MyDbContext db) : ControllerBase
+public sealed class SharedMediaController(MyDbContext db, INotificationService notifications) : ControllerBase
 {
     private const string Pending = "Chờ tiếp nhận";
     private const string AcceptedStatus = "Đã tiếp nhận";
@@ -77,6 +78,8 @@ public sealed class SharedMediaController(MyDbContext db) : ControllerBase
         existing.SharedAt = now;
         existing.UpdatedAt = now;
         await db.SaveChangesAsync(ct);
+        var sourceName = await db.Facilities.AsNoTracking().Where(x => x.Id == media.FacilityId).Select(x => x.FacilityName).FirstOrDefaultAsync(ct) ?? string.Empty;
+        await notifications.EmitAsync("NTF-04", new Dictionary<string, string> { ["MediaName"] = media.MediaName, ["FacilityName"] = sourceName }, orgId, recipient.Id, cancellationToken: ct);
         return Ok(ApiResponse<SharedMediaResponse>.Ok(await MapAsync(existing.Id, ct)));
     }
 
@@ -104,6 +107,9 @@ public sealed class SharedMediaController(MyDbContext db) : ControllerBase
             share.RespondedBy = userId;
             share.UpdatedAt = DateTimeOffset.UtcNow;
             await db.SaveChangesAsync(ct);
+            var mediaName = await db.Media.AsNoTracking().Where(x => x.Id == share.MediaId).Select(x => x.MediaName).FirstOrDefaultAsync(ct) ?? string.Empty;
+            var actorName = await db.Users.AsNoTracking().Where(x => x.Id == userId).Select(x => x.FullName).FirstOrDefaultAsync(ct) ?? userId.ToString();
+            await notifications.EmitAsync("NTF-05", new Dictionary<string, string> { ["MediaName"] = mediaName, ["ActorName"] = actorName }, orgId, share.FromFacilityId, cancellationToken: ct);
         }
         return Ok(ApiResponse<SharedMediaResponse>.Ok(await MapAsync(share.Id, ct)));
     }
