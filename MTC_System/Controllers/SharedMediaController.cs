@@ -40,7 +40,8 @@ public sealed class SharedMediaController(MyDbContext db) : ControllerBase
                 db.Facilities.Where(f => f.Id == x.x.ToFacilityId && !f.IsDeleted).Select(f => f.FacilityName).FirstOrDefault() ?? "",
                 db.Users.Where(u => u.Id == x.m.CreatedBy && !u.IsDeleted).Select(u => u.FullName).FirstOrDefault(),
                 db.Users.Where(u => u.Id == x.m.ApprovedBy && !u.IsDeleted).Select(u => u.FullName).FirstOrDefault(),
-                x.m.CreatedAt, x.x.SharedAt, x.x.Status, x.x.RespondedAt))
+                x.m.CreatedAt, x.x.SharedAt, x.x.Status, x.x.RespondedAt,
+                x.m.SourceType, x.m.Url, x.m.SourceUrl))
             .ToListAsync(ct);
         return Ok(ApiResponse<IReadOnlyList<SharedMediaResponse>>.Ok(rows));
     }
@@ -130,7 +131,8 @@ public sealed class SharedMediaController(MyDbContext db) : ControllerBase
                 db.Facilities.Where(f => f.Id == x.x.FromFacilityId && !f.IsDeleted).Select(f => f.FacilityName).FirstOrDefault() ?? "",
                 db.Facilities.Where(f => f.Id == x.x.ToFacilityId && !f.IsDeleted).Select(f => f.FacilityName).FirstOrDefault() ?? "",
                 db.Users.Where(u => u.Id == x.m.CreatedBy && !u.IsDeleted).Select(u => u.FullName).FirstOrDefault(),
-                db.Users.Where(u => u.Id == x.m.ApprovedBy && !u.IsDeleted).Select(u => u.FullName).FirstOrDefault(), x.m.CreatedAt, x.x.SharedAt, x.x.Status, x.x.RespondedAt))
+                db.Users.Where(u => u.Id == x.m.ApprovedBy && !u.IsDeleted).Select(u => u.FullName).FirstOrDefault(), x.m.CreatedAt, x.x.SharedAt, x.x.Status, x.x.RespondedAt,
+                x.m.SourceType, x.m.Url, x.m.SourceUrl))
             .SingleAsync(ct);
         return row;
     }

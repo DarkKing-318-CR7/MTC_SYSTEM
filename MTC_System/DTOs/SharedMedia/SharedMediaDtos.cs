@@ -1,3 +1,5 @@
+using MTC_System.Models;
+
 namespace MTC_System.DTOs.SharedMedia;
 
 public sealed record CreateSharedMediaRequest(Guid MediaId, Guid ToFacilityId);
@@ -21,4 +23,7 @@ public sealed record SharedMediaResponse(
     DateTimeOffset CreatedAt,
     DateTimeOffset SharedAt,
     string Status,
-    DateTimeOffset? RespondedAt);
+    DateTimeOffset? RespondedAt,
+    MediaSourceMethod SourceType,
+    string? Url,
+    string? SourceUrl);
