@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
@@ -12,6 +12,7 @@ namespace MTC_System.Services
 {
     public class PackageService : IPackageService
     {
+        private static readonly string[] FixedPackageCodes = { "PKG-BASIC", "PKG-STANDARD", "PKG-ENTERPRISE" };
         private readonly MyDbContext _context;
 
         public PackageService(MyDbContext context)
@@ -25,7 +26,7 @@ namespace MTC_System.Services
             var now = DateTimeOffset.UtcNow;
             var packages = await _context.Packages
                 .AsNoTracking()
-                .Where(p => !p.IsDeleted && !p.IsCustom)
+                .Where(p => !p.IsDeleted && !p.IsCustom && FixedPackageCodes.Contains(p.PackageCode))
                 .OrderBy(p => p.MaxStorageGB)
                 .Select(p => new PackageResponseDto
                 {
@@ -54,7 +55,7 @@ namespace MTC_System.Services
             var now = DateTimeOffset.UtcNow;
             var package = await _context.Packages
                 .AsNoTracking()
-                .Where(p => p.Id == id && !p.IsDeleted && !p.IsCustom)
+                .Where(p => p.Id == id && !p.IsDeleted && !p.IsCustom && FixedPackageCodes.Contains(p.PackageCode))
                 .Select(p => new PackageResponseDto
                 {
                     Id = p.Id,
@@ -85,6 +86,8 @@ namespace MTC_System.Services
             PackageCreateDto dto)
         {
             var code = dto.PackageCode.Trim();
+            if (!IsFixedPackage(code, dto.MaxStorageGB, dto.MaxDevices, dto.DurationMonths))
+                return ApiResponse<PackageResponseDto>.Fail("Chi duoc phep dung 3 goi mac dinh 50GB, 200GB va 1000GB");
 
             var codeExists = await _context.Packages
                 .AnyAsync(p => p.PackageCode == code);
@@ -142,7 +145,7 @@ namespace MTC_System.Services
             PackageUpdateDto dto)
         {
             var package = await _context.Packages
-                .FirstOrDefaultAsync(p => p.Id == id && !p.IsDeleted);
+                .FirstOrDefaultAsync(p => p.Id == id && !p.IsDeleted && !p.IsCustom && FixedPackageCodes.Contains(p.PackageCode));
 
             if (package == null)
             {
@@ -151,6 +154,8 @@ namespace MTC_System.Services
             }
 
             var code = dto.PackageCode.Trim();
+            if (!IsFixedPackage(code, dto.MaxStorageGB, dto.MaxDevices, dto.DurationMonths))
+                return ApiResponse<PackageResponseDto>.Fail("Chi duoc phep dung 3 goi mac dinh 50GB, 200GB va 1000GB");
 
             var codeExists = await _context.Packages
                 .AnyAsync(p => p.Id != id && p.PackageCode == code);
@@ -208,13 +213,16 @@ namespace MTC_System.Services
         public async Task<ApiResponse<bool>> DeleteAsync(Guid id)
         {
             var package = await _context.Packages
-                .FirstOrDefaultAsync(p => p.Id == id && !p.IsDeleted);
+                .FirstOrDefaultAsync(p => p.Id == id && !p.IsDeleted && !p.IsCustom && FixedPackageCodes.Contains(p.PackageCode));
 
             if (package == null)
             {
                 return ApiResponse<bool>.Fail(
                     "Không tìm thấy gói dịch vụ");
             }
+
+            if (FixedPackageCodes.Contains(package.PackageCode))
+                return ApiResponse<bool>.Fail("Khong duoc xoa 3 goi dung luong mac dinh");
 
             var now = DateTimeOffset.UtcNow;
             if (package.IsActive && now >= package.RegistrationStartsAt && now <= package.RegistrationEndsAt)
@@ -232,6 +240,14 @@ namespace MTC_System.Services
                 true,
                 "Đã xóa mềm gói dịch vụ thành công");
         }
+
+        private static bool IsFixedPackage(string code, int storageGB, int maxDevices, int durationMonths) => code switch
+        {
+            "PKG-BASIC" => storageGB == 50 && maxDevices == 5 && durationMonths == 1,
+            "PKG-STANDARD" => storageGB == 200 && maxDevices == 20 && durationMonths == 6,
+            "PKG-ENTERPRISE" => storageGB == 1000 && maxDevices == 100 && durationMonths == 12,
+            _ => false
+        };
 
         private async Task<string?> ValidateCatalogAsync(int storageGB, int durationMonths,
             DateTimeOffset startsAt, DateTimeOffset endsAt, Guid? excludedId)

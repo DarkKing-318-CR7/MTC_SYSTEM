@@ -34,13 +34,17 @@ var certPath = Path.Combine(
 // Cấu hình Kestrel hỗ trợ cả HTTP (5006) và HTTPS (443 với chứng chỉ alta-api.pfx)
 builder.WebHost.ConfigureKestrel(serverOptions =>
 {
-    serverOptions.ListenAnyIP(5006);
-    if (File.Exists(certPath))
+    // In Development, honor URLs from launchSettings.json for Visual Studio profiles.
+    if (!builder.Environment.IsDevelopment())
     {
-        serverOptions.ListenAnyIP(443, listenOptions =>
+        serverOptions.ListenAnyIP(5006);
+        if (File.Exists(certPath))
         {
-            listenOptions.UseHttps(certPath, "123456");
-        });
+            serverOptions.ListenAnyIP(443, listenOptions =>
+            {
+                listenOptions.UseHttps(certPath, "123456");
+            });
+        }
     }
 });
 

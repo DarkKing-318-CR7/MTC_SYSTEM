@@ -83,7 +83,9 @@ public sealed class UpgradePackageService(MyDbContext db)
         if (d.DurationMonths is not (1 or 6 or 12)) return "Thời hạn gói nâng cấp phải là 1, 6 hoặc 12 tháng";
         if (d.Price < 0 || d.AdditionalDevices < 0 || d.AdditionalStorageGB < 0) return "Giá và tài nguyên không được âm";
         if (d.SalesEndsAt < d.SalesStartsAt) return "Ngày kết thúc mở bán phải sau ngày bắt đầu";
-        if (!await db.Packages.AnyAsync(x => x.Id == d.PackageId && !x.IsDeleted && !x.IsCustom)) return "Gói cơ sở không tồn tại";
+        if (!await db.Packages.AnyAsync(x => x.Id == d.PackageId && !x.IsDeleted && !x.IsCustom &&
+            (x.PackageCode == "PKG-BASIC" || x.PackageCode == "PKG-STANDARD" || x.PackageCode == "PKG-ENTERPRISE")))
+            return "Goi co so phai la mot trong 3 goi dung luong mac dinh";
         return null;
     }
 

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 
 namespace MTC_System.DTOs.Subscriptions
 {
@@ -18,15 +18,10 @@ namespace MTC_System.DTOs.Subscriptions
 
         public bool AutoRenew { get; set; }
 
-        public int? CustomStorageGB { get; set; }
 
-        public int? CustomMaxDevices { get; set; }
 
-        public int? CustomDurationMonths { get; set; }
 
-        public decimal? CustomPrice { get; set; }
 
-        public string? CustomPackageName { get; set; }
 
         public decimal ActualPrice { get; set; }
 

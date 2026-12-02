@@ -14,9 +14,9 @@ public sealed class PackageChangeService(MyDbContext db)
         if (sub is null) return ApiResponse<SubscriptionPackageChangeResponseDto>.Fail("Không tìm thấy thuê bao");
         if (await db.SubscriptionChanges.AnyAsync(x => x.SubscriptionId == subscriptionId && x.Status == "Đã đặt" && !x.IsDeleted))
             return ApiResponse<SubscriptionPackageChangeResponseDto>.Fail("Thuê bao đã có lịch đổi gói; hãy hủy lịch cũ trước");
-        if (dto.NewPackageId.HasValue == !string.IsNullOrWhiteSpace(dto.CustomPackageName))
-            return ApiResponse<SubscriptionPackageChangeResponseDto>.Fail("Chọn đúng một: gói sẵn hoặc gói khác");
-        if (dto.NewPackageId.HasValue && sub.PackageId == dto.NewPackageId)
+        if (!dto.NewPackageId.HasValue)
+            return ApiResponse<SubscriptionPackageChangeResponseDto>.Fail("Chi duoc chon mot trong 3 goi dung luong mac dinh");
+        if (sub.PackageId == dto.NewPackageId)
             return ApiResponse<SubscriptionPackageChangeResponseDto>.Fail("Không được chọn trùng gói cũ");
 
         var vietnamOffset = TimeSpan.FromHours(7);
@@ -26,30 +26,13 @@ public sealed class PackageChangeService(MyDbContext db)
         if (effectiveDate > sub.EndDate.ToOffset(vietnamOffset).Date.AddDays(1))
             return ApiResponse<SubscriptionPackageChangeResponseDto>.Fail("Ngày hiệu lực không được sau ngày hết hạn gói cũ cộng 1 ngày");
 
-        Package? next = null;
-        int nextMonths;
-        decimal newTotal;
-        if (dto.NewPackageId.HasValue)
-        {
-            next = await db.Packages.FirstOrDefaultAsync(x => x.Id == dto.NewPackageId && !x.IsDeleted && !x.IsCustom);
-            if (next is null) return ApiResponse<SubscriptionPackageChangeResponseDto>.Fail("Không tìm thấy gói bán sẵn");
-            if (!next.IsActive || dto.EffectiveAt < next.RegistrationStartsAt || dto.EffectiveAt > next.RegistrationEndsAt)
-                return ApiResponse<SubscriptionPackageChangeResponseDto>.Fail("Gói mới không mở đăng ký tại ngày hiệu lực");
-            nextMonths = next.DurationMonths;
-            newTotal = next.PricePerMonth * next.DurationMonths;
-        }
-        else
-        {
-            if (!dto.CustomStorageGB.HasValue || dto.CustomStorageGB <= 0 || !dto.CustomMaxDevices.HasValue || dto.CustomMaxDevices < 0 ||
-                !dto.CustomDurationMonths.HasValue || dto.CustomDurationMonths < 0 || !dto.CustomPrice.HasValue || dto.CustomPrice < 0)
-                return ApiResponse<SubscriptionPackageChangeResponseDto>.Fail("Gói khác cần tên, dung lượng, thiết bị, thời hạn và giá hợp lệ");
-            if (await db.Packages.AnyAsync(x => !x.IsDeleted && !x.IsCustom && x.MaxStorageGB == dto.CustomStorageGB && x.DurationMonths == dto.CustomDurationMonths))
-                return ApiResponse<SubscriptionPackageChangeResponseDto>.Fail("Dung lượng và thời hạn này đã có gói sẵn. Hãy chọn gói có sẵn");
-            if (sub.PackageId is null && sub.CustomStorageGB == dto.CustomStorageGB && sub.CustomDurationMonths == dto.CustomDurationMonths)
-                return ApiResponse<SubscriptionPackageChangeResponseDto>.Fail("Không được chọn trùng gói cũ");
-            nextMonths = dto.CustomDurationMonths.Value;
-            newTotal = dto.CustomPrice.Value;
-        }
+        var next = await db.Packages.FirstOrDefaultAsync(x => x.Id == dto.NewPackageId.Value && !x.IsDeleted && !x.IsCustom &&
+            (x.PackageCode == "PKG-BASIC" || x.PackageCode == "PKG-STANDARD" || x.PackageCode == "PKG-ENTERPRISE"));
+        if (next is null) return ApiResponse<SubscriptionPackageChangeResponseDto>.Fail("Khong tim thay goi dung luong mac dinh");
+        if (!next.IsActive || dto.EffectiveAt < next.RegistrationStartsAt || dto.EffectiveAt > next.RegistrationEndsAt)
+            return ApiResponse<SubscriptionPackageChangeResponseDto>.Fail("Goi moi khong mo dang ky tai ngay hieu luc");
+        var nextMonths = next.DurationMonths;
+        var newTotal = next.PricePerMonth * next.DurationMonths;
 
         var oldPackage = sub.PackageId.HasValue ? await db.Packages.FirstOrDefaultAsync(x => x.Id == sub.PackageId.Value) : null;
         var oldMonths = sub.PackageId.HasValue ? oldPackage?.DurationMonths ?? 0 : sub.CustomDurationMonths ?? 0;
@@ -60,11 +43,11 @@ public sealed class PackageChangeService(MyDbContext db)
         var change = new SubscriptionChange
         {
             OrganizationId = sub.OrganizationId, SubscriptionId = sub.Id, NewPackageId = next?.Id,
-            CustomPackageName = next is null ? dto.CustomPackageName!.Trim() : null,
-            CustomStorageGB = next is null ? dto.CustomStorageGB : null,
-            CustomMaxDevices = next is null ? dto.CustomMaxDevices : null,
-            CustomDurationMonths = next is null ? dto.CustomDurationMonths : null,
-            CustomPrice = next is null ? dto.CustomPrice : null,
+            CustomPackageName = null,
+            CustomStorageGB = null,
+            CustomMaxDevices = null,
+            CustomDurationMonths = null,
+            CustomPrice = null,
             EffectiveAt = dto.EffectiveAt, Amount = quote.Amount, Discount = quote.Discount,
             AmountDue = quote.AmountDue, BonusDays = quote.BonusDays, ChangeType = quote.ChangeType
         };
@@ -118,7 +101,7 @@ public sealed class PackageChangeService(MyDbContext db)
     private static decimal RoundMoney(decimal value) => Math.Round(value, 2, MidpointRounding.AwayFromZero);
     private static SubscriptionPackageChangeResponseDto ToDto(SubscriptionChange x) => new()
     {
-        Id = x.Id, SubscriptionId = x.SubscriptionId, NewPackageId = x.NewPackageId, CustomPackageName = x.CustomPackageName,
+        Id = x.Id, SubscriptionId = x.SubscriptionId, NewPackageId = x.NewPackageId,
         EffectiveAt = x.EffectiveAt, Amount = x.Amount, Discount = x.Discount, AmountDue = x.AmountDue,
         BonusDays = x.BonusDays, ChangeType = x.ChangeType, Status = x.Status
     };
