@@ -45,12 +45,8 @@ public sealed class UpgradePurchaserDto
 
 public sealed class PackageChangeRequestDto
 {
+    [Required]
     public Guid? NewPackageId { get; set; }
-    public string? CustomPackageName { get; set; }
-    public int? CustomStorageGB { get; set; }
-    public int? CustomMaxDevices { get; set; }
-    public int? CustomDurationMonths { get; set; } // 0 = không thời hạn
-    public decimal? CustomPrice { get; set; }
     public DateTimeOffset EffectiveAt { get; set; }
 }
 
@@ -71,7 +67,6 @@ public sealed class SubscriptionPackageChangeResponseDto
     public Guid Id { get; set; }
     public Guid SubscriptionId { get; set; }
     public Guid? NewPackageId { get; set; }
-    public string? CustomPackageName { get; set; }
     public DateTimeOffset EffectiveAt { get; set; }
     public decimal Amount { get; set; }
     public decimal Discount { get; set; }

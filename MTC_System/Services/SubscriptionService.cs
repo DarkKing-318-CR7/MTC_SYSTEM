@@ -1,4 +1,4 @@
-﻿using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore;
 using MTC_System.Common;
 using MTC_System.Data;
 using MTC_System.DTOs.Subscriptions;
@@ -35,11 +35,6 @@ namespace MTC_System.Services
                     EndDate = s.EndDate,
                     Status = s.Status,
                     AutoRenew = s.AutoRenew,
-                    CustomStorageGB = s.CustomStorageGB,
-                    CustomMaxDevices = s.CustomMaxDevices,
-                    CustomDurationMonths = s.CustomDurationMonths,
-                    CustomPrice = s.CustomPrice,
-                    CustomPackageName = s.CustomPackageName,
                     ActualPrice = s.ActualPrice,
                     Notes = s.Notes,
                     CreatedAt = s.CreatedAt,
@@ -65,11 +60,6 @@ namespace MTC_System.Services
                     EndDate = s.EndDate,
                     Status = s.Status,
                     AutoRenew = s.AutoRenew,
-                    CustomStorageGB = s.CustomStorageGB,
-                    CustomMaxDevices = s.CustomMaxDevices,
-                    CustomDurationMonths = s.CustomDurationMonths,
-                    CustomPrice = s.CustomPrice,
-                    CustomPackageName = s.CustomPackageName,
                     ActualPrice = s.ActualPrice,
                     Notes = s.Notes,
                     CreatedAt = s.CreatedAt,
@@ -105,32 +95,14 @@ namespace MTC_System.Services
                     "Tổ chức không tồn tại");
             }
 
-            if (dto.PackageId.HasValue)
-            {
-                var packageExists = await _context.Packages.AnyAsync(p => p.Id == dto.PackageId.Value &&
-                    !p.IsDeleted && !p.IsCustom && p.IsActive && dto.StartDate >= p.RegistrationStartsAt && dto.StartDate <= p.RegistrationEndsAt);
+            if (!dto.PackageId.HasValue)
+                return ApiResponse<SubscriptionResponseDto>.Fail("Phai chon mot trong 3 goi dung luong mac dinh");
 
-                if (!packageExists)
-                {
-                    return ApiResponse<SubscriptionResponseDto>.Fail(
-                        "Gói dịch vụ không tồn tại");
-                }
-            }
-            else if (string.IsNullOrWhiteSpace(dto.CustomPackageName))
-            {
-                return ApiResponse<SubscriptionResponseDto>.Fail(
-                    "Vui lòng nhập tên gói khi sử dụng gói tùy chỉnh");
-            }
-            else if (!dto.CustomStorageGB.HasValue || dto.CustomStorageGB <= 0 || !dto.CustomDurationMonths.HasValue ||
-                     !dto.CustomPrice.HasValue || dto.CustomPrice < 0)
-            {
-                return ApiResponse<SubscriptionResponseDto>.Fail("Gói khác cần dung lượng, thời hạn và giá hợp lệ");
-            }
-            else if (await _context.Packages.AnyAsync(p => !p.IsDeleted && !p.IsCustom &&
-                         p.MaxStorageGB == dto.CustomStorageGB && p.DurationMonths == dto.CustomDurationMonths))
-            {
-                return ApiResponse<SubscriptionResponseDto>.Fail("Dung lượng và thời hạn này đã có gói sẵn. Hãy chọn gói có sẵn");
-            }
+            var packageExists = await _context.Packages.AnyAsync(p => p.Id == dto.PackageId.Value &&
+                !p.IsDeleted && !p.IsCustom && (p.PackageCode == "PKG-BASIC" || p.PackageCode == "PKG-STANDARD" || p.PackageCode == "PKG-ENTERPRISE") &&
+                p.IsActive && dto.StartDate >= p.RegistrationStartsAt && dto.StartDate <= p.RegistrationEndsAt);
+            if (!packageExists)
+                return ApiResponse<SubscriptionResponseDto>.Fail("Goi mac dinh khong ton tai hoac dang dong dang ky");
 
             var subscription = new Subscription
             {
@@ -140,11 +112,11 @@ namespace MTC_System.Services
                 EndDate = dto.EndDate.ToUniversalTime(),
                 Status = dto.Status,
                 AutoRenew = dto.AutoRenew,
-                CustomStorageGB = dto.CustomStorageGB,
-                CustomMaxDevices = dto.CustomMaxDevices,
-                CustomDurationMonths = dto.CustomDurationMonths,
-                CustomPrice = dto.CustomPrice,
-                CustomPackageName = dto.CustomPackageName,
+                CustomStorageGB = null,
+                CustomMaxDevices = null,
+                CustomDurationMonths = null,
+                CustomPrice = null,
+                CustomPackageName = null,
                 ActualPrice = dto.ActualPrice,
                 Notes = dto.Notes
             };
@@ -155,7 +127,7 @@ namespace MTC_System.Services
             try
             {
                 var orgName = await _context.Organizations.Where(o => o.Id == dto.OrganizationId).Select(o => o.OrganizationName).FirstOrDefaultAsync() ?? "Tổ chức";
-                var packageName = dto.CustomPackageName ?? await _context.Packages.Where(p => p.Id == dto.PackageId).Select(p => p.PackageName).FirstOrDefaultAsync() ?? "Gói cước";
+                var packageName = await _context.Packages.Where(p => p.Id == dto.PackageId).Select(p => p.PackageName).FirstOrDefaultAsync() ?? "Gói cước";
                 await _notifications.SendEmailTemplateAsync("EML-01", dto.OrganizationId, new Dictionary<string, string> { ["OrganizationName"] = orgName, ["PackageName"] = packageName });
             }
             catch (Exception ex) { _logger.LogWarning(ex, "Could not send EML-01 after subscription creation {SubscriptionId}", subscription.Id); }
@@ -189,43 +161,26 @@ namespace MTC_System.Services
                     "Ngày kết thúc phải sau ngày bắt đầu");
             }
 
-            if (dto.PackageId.HasValue)
-            {
-                var packageExists = await _context.Packages.AnyAsync(p => p.Id == dto.PackageId.Value &&
-                    !p.IsDeleted && !p.IsCustom && p.IsActive && dto.StartDate >= p.RegistrationStartsAt && dto.StartDate <= p.RegistrationEndsAt);
+            if (!dto.PackageId.HasValue)
+                return ApiResponse<SubscriptionResponseDto>.Fail("Phai chon mot trong 3 goi dung luong mac dinh");
 
-                if (!packageExists)
-                {
-                    return ApiResponse<SubscriptionResponseDto>.Fail(
-                        "Gói dịch vụ không tồn tại");
-                }
-            }
-            else if (string.IsNullOrWhiteSpace(dto.CustomPackageName))
-            {
-                return ApiResponse<SubscriptionResponseDto>.Fail(
-                    "Vui lòng nhập tên gói khi sử dụng gói tùy chỉnh");
-            }
-            else if (!dto.CustomStorageGB.HasValue || dto.CustomStorageGB <= 0 || !dto.CustomDurationMonths.HasValue ||
-                     !dto.CustomPrice.HasValue || dto.CustomPrice < 0)
-            {
-                return ApiResponse<SubscriptionResponseDto>.Fail("Gói khác cần dung lượng, thời hạn và giá hợp lệ");
-            }
-            else if (await _context.Packages.AnyAsync(p => !p.IsDeleted && !p.IsCustom &&
-                         p.MaxStorageGB == dto.CustomStorageGB && p.DurationMonths == dto.CustomDurationMonths))
-            {
-                return ApiResponse<SubscriptionResponseDto>.Fail("Dung lượng và thời hạn này đã có gói sẵn. Hãy chọn gói có sẵn");
-            }
+            var packageExists = await _context.Packages.AnyAsync(p => p.Id == dto.PackageId.Value &&
+                !p.IsDeleted && !p.IsCustom && (p.PackageCode == "PKG-BASIC" || p.PackageCode == "PKG-STANDARD" || p.PackageCode == "PKG-ENTERPRISE") &&
+                p.IsActive && dto.StartDate >= p.RegistrationStartsAt && dto.StartDate <= p.RegistrationEndsAt);
+            if (!packageExists)
+                return ApiResponse<SubscriptionResponseDto>.Fail("Goi mac dinh khong ton tai hoac dang dong dang ky");
+
 
             subscription.PackageId = dto.PackageId;
             subscription.StartDate = dto.StartDate.ToUniversalTime();
             subscription.EndDate = dto.EndDate.ToUniversalTime();
             subscription.Status = dto.Status;
             if (dto.AutoRenew.HasValue) subscription.AutoRenew = dto.AutoRenew.Value;
-            subscription.CustomStorageGB = dto.CustomStorageGB;
-            subscription.CustomMaxDevices = dto.CustomMaxDevices;
-            subscription.CustomDurationMonths = dto.CustomDurationMonths;
-            subscription.CustomPrice = dto.CustomPrice;
-            subscription.CustomPackageName = dto.CustomPackageName;
+            subscription.CustomStorageGB = null;
+            subscription.CustomMaxDevices = null;
+            subscription.CustomDurationMonths = null;
+            subscription.CustomPrice = null;
+            subscription.CustomPackageName = null;
             subscription.ActualPrice = dto.ActualPrice;
             subscription.Notes = dto.Notes;
             subscription.UpdatedAt = DateTimeOffset.UtcNow;
@@ -234,7 +189,7 @@ namespace MTC_System.Services
 
             try
             {
-                var packageName = dto.CustomPackageName ?? await _context.Packages.Where(p => p.Id == dto.PackageId).Select(p => p.PackageName).FirstOrDefaultAsync() ?? "Gói cước";
+                var packageName = await _context.Packages.Where(p => p.Id == dto.PackageId).Select(p => p.PackageName).FirstOrDefaultAsync() ?? "Gói cước";
                 var values = new Dictionary<string, string> { ["PackageName"] = packageName, ["EndDate"] = dto.EndDate.ToString("dd/MM/yyyy") };
                 if (dto.EndDate > previousEndDate)
                 {
