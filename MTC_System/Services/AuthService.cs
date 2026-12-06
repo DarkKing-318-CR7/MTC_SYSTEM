@@ -362,7 +362,7 @@ namespace MTC_System.Services
         private async Task<(string roleCode, string? orgName, string? facilityName)> GetUserMetadataAsync(User user)
         {
             // 1. Lấy vai trò (Role)
-            string roleCode = "User";
+            string roleCode = "USER";
             var userRole = await _context.UserRoles.FirstOrDefaultAsync(ur => ur.UserId == user.Id && !ur.IsDeleted);
             if (userRole != null)
             {
@@ -374,7 +374,7 @@ namespace MTC_System.Services
             }
             else if (!user.OrganizationId.HasValue && !user.FacilityId.HasValue)
             {
-                roleCode = "Administrator"; // System Admin
+                roleCode = "ADMINISTRATOR"; // System Admin
             }
 
             // 2. Lấy tên tổ chức
