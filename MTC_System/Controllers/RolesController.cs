@@ -8,6 +8,7 @@ using MTC_System.Services.Interfaces;
 
 namespace MTC_System.Controllers
 {
+    [Authorize]
     [ApiController]
     [Route("api/[controller]")]
     public class RolesController : ControllerBase

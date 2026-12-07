@@ -1,5 +1,6 @@
 using System;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using MTC_System.Common;
 using MTC_System.DTOs;
@@ -12,6 +13,7 @@ namespace MTC_System.Controllers
     /// - Thiết lập hệ thống: Chỉ hiển thị ở cấp Tổ chức cao nhất và áp dụng cho toàn bộ tổ chức (Chế độ tạo bản tin & Múi giờ).
     /// - Cấu hình cá nhân: Múi giờ và Chế độ xem bản tin (dạng bảng/lịch).
     /// </summary>
+    [Authorize]
     [Route("api/[controller]")]
     [ApiController]
     public class SystemSettingsController : ControllerBase

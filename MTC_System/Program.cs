@@ -31,20 +31,32 @@ var certPath = Path.Combine(
     "certs",
     "alta-api.pfx");
 
-// Cấu hình Kestrel hỗ trợ cả HTTP (5006) và HTTPS (443 với chứng chỉ alta-api.pfx)
+// Cấu hình Kestrel hỗ trợ đồng thời HTTP (5006) và HTTPS (443 & 7259 với chứng chỉ alta-api.pfx)
+// Giúp Frontend (proxy 5006, https://localhost) và Visual Studio profile (https://localhost:7259) đều kết nối được
 builder.WebHost.ConfigureKestrel(serverOptions =>
 {
-    // In Development, honor URLs from launchSettings.json for Visual Studio profiles.
-    if (!builder.Environment.IsDevelopment())
+    serverOptions.ListenAnyIP(5006);
+    if (File.Exists(certPath))
     {
-        serverOptions.ListenAnyIP(5006);
-        if (File.Exists(certPath))
+        serverOptions.ListenAnyIP(443, listenOptions =>
         {
-            serverOptions.ListenAnyIP(443, listenOptions =>
+            listenOptions.UseHttps(certPath, "123456");
+        });
+
+        if (builder.Environment.IsDevelopment())
+        {
+            serverOptions.ListenAnyIP(7259, listenOptions =>
             {
                 listenOptions.UseHttps(certPath, "123456");
             });
         }
+    }
+    else if (builder.Environment.IsDevelopment())
+    {
+        serverOptions.ListenAnyIP(7259, listenOptions =>
+        {
+            listenOptions.UseHttps();
+        });
     }
 });
 
@@ -56,12 +68,17 @@ builder.Services.AddControllers()
         options.JsonSerializerOptions.ReferenceHandler = System.Text.Json.Serialization.ReferenceHandler.IgnoreCycles;
     });
 
-// Cấu hình CORS cho phép Frontend gọi API (hỗ trợ mọi port localhost: 3000, 5173, 5174, 5175...)
+// Cấu hình CORS cho phép Frontend gọi API (hỗ trợ mọi port localhost/127.0.0.1: 3000, 5173, 5174, 5175...)
 builder.Services.AddCors(options =>
 {
     options.AddPolicy("AllowFrontend", policy =>
     {
-        policy.SetIsOriginAllowed(origin => new Uri(origin).Host == "localhost")
+        policy.SetIsOriginAllowed(origin =>
+              {
+                  if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri)) return false;
+                  return uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+                      || uri.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase);
+              })
               .AllowAnyHeader()
               .AllowAnyMethod()
               .AllowCredentials();
@@ -210,6 +227,7 @@ builder.Services.AddScoped<IPackageService, PackageService>();
 builder.Services.AddScoped<ISubscriptionService, SubscriptionService>();
 builder.Services.AddScoped<UpgradePackageService>();
 builder.Services.AddScoped<PackageChangeService>();
+builder.Services.AddScoped<IInvoiceService, InvoiceService>();
 
 // [Dev 2]
 builder.Services.AddScoped<IChunkedMediaUploadSvc, ChunkedMediaUploadSvc>();

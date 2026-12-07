@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using MTC_System.Common;
 using MTC_System.DTOs.Packages;
@@ -5,6 +6,7 @@ using MTC_System.Services;
 
 namespace MTC_System.Controllers;
 
+[Authorize]
 [ApiController]
 [Route("api/Subscriptions/{subscriptionId:guid}/package-changes")]
 public sealed class SubscriptionPackageChangesController(PackageChangeService service) : ControllerBase

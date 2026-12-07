@@ -2,6 +2,7 @@ using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using MTC_System.Common;
 using MTC_System.Data;
 using MTC_System.Models;
 
@@ -32,8 +33,8 @@ public sealed class UserNotificationsController : ControllerBase
         {
             n.Id, n.Title, n.Content, n.NotificationType, n.OrganizationId, n.FacilityId,
             SentAt = n.SentAt ?? n.CreatedAt, IsRead = readIdSet.Contains(n.Id)
-        });
-        return Ok(result);
+        }).ToList();
+        return Ok(ApiResponse<object>.Ok(result));
     }
 
     [HttpPost("{id:guid}/read")]
@@ -48,13 +49,13 @@ public sealed class UserNotificationsController : ControllerBase
                 )
             : scoped.Where(n => n.TargetUserId == userId);
         var exists = await scoped.AnyAsync(ct);
-        if (!exists) return NotFound();
+        if (!exists) return NotFound(ApiResponse<bool>.Fail("Không tìm thấy thông báo."));
         if (!await _db.SystemNotificationReads.AnyAsync(r => r.NotificationId == id && r.UserId == userId && !r.IsDeleted, ct))
         {
             _db.SystemNotificationReads.Add(new SystemNotificationRead { NotificationId = id, UserId = userId });
             await _db.SaveChangesAsync(ct);
         }
-        return NoContent();
+        return Ok(ApiResponse<bool>.Ok(true, "Đã đánh dấu đã đọc."));
     }
 
     private bool TryUserScope(out Guid userId, out Guid? organizationId, out Guid? facilityId)

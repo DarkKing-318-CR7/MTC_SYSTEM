@@ -472,9 +472,34 @@ namespace MTC_System.Controllers
         /// Kích hoạt điều phối bản tin ngay lập tức tới các thiết bị trực tuyến
         /// </summary>
         [HttpPost("{id}/dispatch")]
-        [Authorize(Roles = "ADMINISTRATOR,CREATOR,IT")]
-        public async Task<IActionResult> DispatchNow(Guid id, [FromServices] IBroadcastRealtimeDispatcher dispatcher, CancellationToken cancellationToken)
+        [Authorize(Roles = "ADMINISTRATOR,Administrator,CREATOR,Creator,IT")]
+        public async Task<IActionResult> DispatchNow(
+            Guid id,
+            [FromServices] IBroadcastRealtimeDispatcher dispatcher,
+            [FromServices] MyDbContext db,
+            CancellationToken cancellationToken)
         {
+            var broadcast = await db.Broadcasts
+                .AsNoTracking()
+                .Where(b => b.Id == id && !b.IsDeleted)
+                .Select(b => new { b.Id, b.OrganizationId })
+                .FirstOrDefaultAsync(cancellationToken);
+
+            if (broadcast == null)
+            {
+                return NotFound(ApiResponse<object>.Fail("Không tìm thấy bản tin."));
+            }
+
+            var userScope = User.GetUserScope();
+            if (!userScope.IsSystemAdministrator)
+            {
+                if (!userScope.OrganizationId.HasValue || userScope.OrganizationId.Value != broadcast.OrganizationId)
+                {
+                    return StatusCode(StatusCodes.Status403Forbidden,
+                        ApiResponse<object>.Fail("Bạn không có quyền điều phối bản tin của tổ chức khác."));
+                }
+            }
+
             var count = await dispatcher.DispatchBroadcastToDevicesAsync(id, cancellationToken: cancellationToken);
             return Ok(ApiResponse<object>.Ok(new { dispatchedCount = count }, $"Đã điều phối bản tin tới {count} thiết bị."));
         }

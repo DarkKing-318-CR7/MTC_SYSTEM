@@ -2,6 +2,7 @@ using System.Security.Claims;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using MTC_System.Common;
 using MTC_System.Data;
 
 namespace MTC_System.Controllers;
@@ -19,10 +20,10 @@ public sealed class ReportsController : ControllerBase
         if (Guid.TryParse(User.FindFirstValue("organizationId"), out _)) return Forbid();
         var start = from?.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);
         var end = to?.AddDays(1).ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);
-        if (from.HasValue && to.HasValue && from.Value > to.Value) return BadRequest("Khoảng thời gian không hợp lệ.");
+        if (from.HasValue && to.HasValue && from.Value > to.Value) return BadRequest(ApiResponse<object>.Fail("Khoảng thời gian không hợp lệ."));
         period = period.ToLowerInvariant();
         if (reportCode.Equals("SYS-RPT-13", StringComparison.OrdinalIgnoreCase) && period is not ("day" or "month" or "year"))
-            return BadRequest("period phải là day, month hoặc year.");
+            return BadRequest(ApiResponse<object>.Fail("period phải là day, month hoặc year."));
         object? data = reportCode.ToUpperInvariant() switch
         {
             "SYS-RPT-01" => new { totalDevices = await _db.Devices.CountAsync(x => !x.IsDeleted, ct) },
@@ -40,7 +41,9 @@ public sealed class ReportsController : ControllerBase
             "SYS-RPT-13" => await RegistrationsByPeriodAsync(start, end, period, ct),
             _ => null
         };
-        return data == null ? NotFound(new { message = "Mã báo cáo không hợp lệ. Hỗ trợ SYS-RPT-01 đến SYS-RPT-13." }) : Ok(data);
+        return data == null
+            ? NotFound(ApiResponse<object>.Fail("Mã báo cáo không hợp lệ. Hỗ trợ SYS-RPT-01 đến SYS-RPT-13."))
+            : Ok(ApiResponse<object>.Ok(data));
     }
 
     [HttpGet("end-user/{group}")]
@@ -54,7 +57,7 @@ public sealed class ReportsController : ControllerBase
         if (facilityId.HasValue) facilityIds = new HashSet<Guid> { facilityId.Value };
         var start = from?.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);
         var end = to?.AddDays(1).ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);
-        if (from.HasValue && to.HasValue && from.Value > to.Value) return BadRequest("Khoảng thời gian không hợp lệ.");
+        if (from.HasValue && to.HasValue && from.Value > to.Value) return BadRequest(ApiResponse<object>.Fail("Khoảng thời gian không hợp lệ."));
         object? data = group.ToLowerInvariant() switch
         {
             "capacity" => await GetOrganizationStorageAsync(orgId, start, end, ct),
@@ -64,7 +67,9 @@ public sealed class ReportsController : ControllerBase
             "broadcasts" => await GetBroadcastReportsAsync(orgId, facilityIds, start, end, ct),
             _ => null
         };
-        return data == null ? NotFound(new { message = "Nhóm báo cáo phải là capacity, facilities, devices, media hoặc broadcasts." }) : Ok(data);
+        return data == null
+            ? NotFound(ApiResponse<object>.Fail("Nhóm báo cáo phải là capacity, facilities, devices, media hoặc broadcasts."))
+            : Ok(ApiResponse<object>.Ok(data));
     }
 
     private async Task<object> GetStorageBreakdownAsync(CancellationToken ct)
