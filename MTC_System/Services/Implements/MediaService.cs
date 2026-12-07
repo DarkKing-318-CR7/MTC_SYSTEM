@@ -126,7 +126,9 @@ public sealed class MediaService : IMediaService
     private async Task<MediaResponse> ReviewAsync(Guid id, Guid organizationId, Guid? facilityId, Guid checkerId, bool approve, string? reason, CancellationToken cancellationToken)
     {
         var facilityScope = await ResolveFacilityScopeAsync(organizationId, facilityId, cancellationToken);
-        var media = await Scope(_db.Media.AsNoTracking().Where(x => x.Id == id && !x.IsDeleted), organizationId, facilityScope)
+        // Review mutates approval/audit fields, so this entity must remain tracked
+        // until SaveChangesAsync persists the transition.
+        var media = await Scope(_db.Media.Where(x => x.Id == id && !x.IsDeleted), organizationId, facilityScope)
             .SingleOrDefaultAsync(cancellationToken)
             ?? throw Error(StatusCodes.Status404NotFound, "Không tìm thấy media.");
         if (media.ApprovalStatus != Pending)
