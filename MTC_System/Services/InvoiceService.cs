@@ -615,6 +615,67 @@ public sealed class InvoiceService : IInvoiceService
         }
     }
 
+    public async Task<(string RspCode, string Message, InvoiceResponseDto? Invoice)> ConfirmPaymentByGatewayAsync(
+        string invoiceCode,
+        decimal paidAmountVnd,
+        string paymentMethod,
+        string? gatewayTransactionNo,
+        string? bankCode,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(invoiceCode))
+            return ("01", "Order not found", null);
+
+        var normalizedCode = invoiceCode.Trim();
+        var existing = await _db.Invoices.AsNoTracking()
+            .FirstOrDefaultAsync(i => i.InvoiceCode == normalizedCode && !i.IsDeleted, ct);
+
+        if (existing == null)
+            return ("01", "Order not found", null);
+
+        if (Math.Abs(existing.AmountDue - paidAmountVnd) >= 1m)
+            return ("04", "Invalid amount", null);
+
+        if (existing.Status == StatusPaid)
+        {
+            var paidDto = (await MapToDtosAsync(new List<Invoice> { existing }, ct))[0];
+            return ("02", "Order already confirmed", paidDto);
+        }
+
+        if (existing.Status == StatusCanceled)
+            return ("02", "Order already canceled", null);
+
+        var noteParts = new List<string>();
+        if (!string.IsNullOrWhiteSpace(gatewayTransactionNo)) noteParts.Add($"Mã GD {paymentMethod}: {gatewayTransactionNo}");
+        if (!string.IsNullOrWhiteSpace(bankCode)) noteParts.Add($"Ngân hàng: {bankCode}");
+
+        var systemScope = new UserScopeContext(null, null, null, true);
+        var confirmResult = await ConfirmPaymentAsync(
+            existing.Id,
+            new InvoiceConfirmDto
+            {
+                PaymentMethod = paymentMethod,
+                Notes = noteParts.Count > 0 ? string.Join(" | ", noteParts) : $"Tự động xác nhận qua {paymentMethod}"
+            },
+            systemScope,
+            ct);
+
+        if (!confirmResult.Success)
+        {
+            // Kiểm tra lại trường hợp IPN và Return chạy đồng thời (race condition)
+            var recheck = await _db.Invoices.AsNoTracking()
+                .FirstOrDefaultAsync(i => i.Id == existing.Id && !i.IsDeleted, ct);
+            if (recheck?.Status == StatusPaid)
+            {
+                var paidDto = (await MapToDtosAsync(new List<Invoice> { recheck }, ct))[0];
+                return ("02", "Order already confirmed", paidDto);
+            }
+            return ("99", confirmResult.Message, null);
+        }
+
+        return ("00", "Confirm Success", confirmResult.Data);
+    }
+
     private async Task<List<InvoiceResponseDto>> MapToDtosAsync(List<Invoice> invoices, CancellationToken ct)
     {
         if (invoices.Count == 0) return new List<InvoiceResponseDto>();

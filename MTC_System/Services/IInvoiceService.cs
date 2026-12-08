@@ -44,4 +44,17 @@ public interface IInvoiceService
         InvoiceCancelDto? dto,
         UserScopeContext scope,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// Xác nhận hóa đơn tự động từ cổng thanh toán (VNPay IPN / Return URL) theo mã hóa đơn.
+    /// Trả về (RspCode, Message, Invoice) tương thích chuẩn VNPay IPN:
+    /// "00" = Thành công, "01" = Không tìm thấy đơn, "02" = Đơn đã xác nhận, "04" = Sai số tiền, "99" = Lỗi khác.
+    /// </summary>
+    Task<(string RspCode, string Message, InvoiceResponseDto? Invoice)> ConfirmPaymentByGatewayAsync(
+        string invoiceCode,
+        decimal paidAmountVnd,
+        string paymentMethod,
+        string? gatewayTransactionNo,
+        string? bankCode,
+        CancellationToken ct = default);
 }

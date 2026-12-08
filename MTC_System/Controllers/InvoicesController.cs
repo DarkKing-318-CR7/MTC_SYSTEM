@@ -111,7 +111,7 @@ public sealed class InvoicesController : ControllerBase
         CancellationToken ct = default)
     {
         var scope = User.GetUserScope();
-        if (!scope.IsSystemAdministrator)
+        if (scope.OrganizationId.HasValue || !scope.IsSystemAdministrator)
             return StatusCode(403, ApiResponse<InvoiceResponseDto>.Fail("Chỉ Quản trị viên hệ thống (System Admin) mới có quyền xác nhận thanh toán."));
 
         var result = await _invoiceService.ConfirmPaymentAsync(id, dto, scope, ct);
