@@ -54,6 +54,7 @@ public sealed class ScheduledEmailWorker : BackgroundService
         var pendingEmails = await db.SystemNotifications
             .Where(notification => !notification.IsDeleted
                 && !notification.IsSent
+                && notification.DeliveryError == null
                 && notification.DeliveryChannel == "Email"
                 && (!notification.ScheduledAt.HasValue || notification.ScheduledAt <= now))
             .OrderBy(notification => notification.CreatedAt)
