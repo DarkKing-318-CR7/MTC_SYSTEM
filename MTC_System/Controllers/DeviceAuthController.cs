@@ -93,7 +93,16 @@ public sealed class DeviceAuthController : ControllerBase
         if (deviceId == Guid.Empty)
             return Unauthorized(ApiResponse<object>.Fail("Token thiết bị không hợp lệ."));
 
-        var ackResult = _commandManager.ProcessAck(request.CommandId, deviceId, request.Status, request.ErrorMessage);
+        var rawAckStatus = request.Status?.Trim();
+        if (rawAckStatus is null ||
+            !new[] { "Success", "Failed", "Rejected" }.Any(x => string.Equals(x, rawAckStatus, StringComparison.OrdinalIgnoreCase)))
+            return BadRequest(ApiResponse<object>.Fail("ACK status chỉ nhận Success, Failed hoặc Rejected."));
+        var ackStatus = new[] { "Success", "Failed", "Rejected" }
+            .First(x => string.Equals(x, rawAckStatus, StringComparison.OrdinalIgnoreCase));
+
+        var commandState = _commandManager.GetCommand(request.CommandId);
+
+        var ackResult = _commandManager.ProcessAck(request.CommandId, deviceId, ackStatus, request.ErrorMessage);
 
         // Command not found -> return NotFound (Item 6)
         if (ackResult == CommandAckResult.NotFound)
@@ -108,8 +117,8 @@ public sealed class DeviceAuthController : ControllerBase
             return Ok(ApiResponse<object>.Ok(new { commandId = request.CommandId, idempotent = true }, "ACK trùng lặp đã được ghi nhận thành công."));
 
         // Apply volume ONLY after successful ACK! (Item 8)
-        var cmdState = _commandManager.GetCommand(request.CommandId);
-        if (cmdState != null && cmdState.CommandType == "SetVolume" && request.Status.Equals("Success", StringComparison.OrdinalIgnoreCase) && cmdState.TargetVolume.HasValue)
+        var cmdState = commandState;
+        if (cmdState != null && cmdState.CommandType == "SetVolume" && ackStatus == "Success" && cmdState.TargetVolume.HasValue)
         {
             var device = await _context.Devices.FirstOrDefaultAsync(x => x.Id == deviceId && !x.IsDeleted, cancellationToken);
             if (device != null)
@@ -119,11 +128,59 @@ public sealed class DeviceAuthController : ControllerBase
             }
         }
 
+        if (cmdState is { CommandType: "StopBroadcast", BroadcastId: Guid broadcastId } &&
+            ackStatus == "Success")
+        {
+            var stoppedAt = request.ExecutedAt == default ? DateTimeOffset.UtcNow : request.ExecutedAt;
+            var activeHistories = await _context.DevicePlayHistories
+                .Where(h => h.DeviceId == deviceId && h.BroadcastId == broadcastId &&
+                            h.PlayResult == "Đang phát" && h.EndedAt == null && !h.IsDeleted)
+                .ToListAsync(cancellationToken);
+
+            foreach (var history in activeHistories)
+            {
+                history.EndedAt = stoppedAt.UtcDateTime;
+                history.PlayResult = "Bị gián đoạn";
+                history.Notes = string.IsNullOrWhiteSpace(history.Notes)
+                    ? $"StopCommandAck={request.CommandId}; StoppedAt={stoppedAt:O}"
+                    : $"{history.Notes}; StopCommandAck={request.CommandId}; StoppedAt={stoppedAt:O}";
+            }
+
+            var broadcast = await _context.Broadcasts
+                .FirstOrDefaultAsync(b => b.Id == broadcastId && !b.IsDeleted, cancellationToken);
+            var scheduleIds = await _context.BroadcastSchedules
+                .Where(s => s.BroadcastId == broadcastId && !s.IsDeleted)
+                .Select(s => s.Id)
+                .ToListAsync(cancellationToken);
+            var broadcastDevices = await _context.BroadcastDevices
+                .Where(bd => scheduleIds.Contains(bd.BroadcastScheduleId) && bd.DeviceId == deviceId && !bd.IsDeleted)
+                .ToListAsync(cancellationToken);
+
+            foreach (var target in broadcastDevices)
+            {
+                target.DeviceStatus = broadcast?.Status == "Tạm ngưng" ? "Tạm ngưng" : "Đã kết thúc";
+                target.UpdatedAt = stoppedAt;
+            }
+
+            var hasOtherActivePlayback = await _context.DevicePlayHistories.AnyAsync(
+                h => h.DeviceId == deviceId && h.BroadcastId != broadcastId &&
+                     h.PlayResult == "Đang phát" && h.EndedAt == null && !h.IsDeleted,
+                cancellationToken);
+            var device = await _context.Devices.FirstOrDefaultAsync(
+                d => d.Id == deviceId && !d.IsDeleted,
+                cancellationToken);
+            if (device != null && !hasOtherActivePlayback)
+            {
+                device.PlayStatus = "Dừng phát bản tin";
+                device.UpdatedAt = stoppedAt;
+            }
+        }
+
         _context.DeviceActivityLogs.Add(new DeviceActivityLog
         {
             DeviceId = deviceId,
             ActionType = "CommandAck",
-            Result = request.Status,
+            Result = ackStatus,
             ErrorMessage = request.ErrorMessage,
             ActionDetail = $"{{\"commandId\":\"{request.CommandId}\",\"executedAt\":\"{request.ExecutedAt:O}\"}}"
         });
@@ -217,8 +274,33 @@ public sealed class DeviceAuthController : ControllerBase
             return NotFound(ApiResponse<bool>.Fail("Không tìm thấy phiên phát sóng đang thực hiện của bản tin này trên thiết bị."));
         }
 
-        device.PlayStatus = "Dừng phát bản tin";
+        var targetScheduleIds = broadcast.Schedules
+            .Where(s => !s.IsDeleted)
+            .Select(s => s.Id)
+            .ToList();
+        var broadcastDevices = await _context.BroadcastDevices
+            .Where(bd => targetScheduleIds.Contains(bd.BroadcastScheduleId) && bd.DeviceId == deviceId && !bd.IsDeleted)
+            .ToListAsync(cancellationToken);
+        foreach (var target in broadcastDevices)
+        {
+            target.DeviceStatus = "Đã kết thúc";
+            target.UpdatedAt = request.EndedAt;
+        }
+
+        var hasOtherActivePlayback = await _context.DevicePlayHistories.AnyAsync(
+            h => h.DeviceId == deviceId && h.BroadcastId != request.BroadcastId &&
+                 h.PlayResult == "Đang phát" && h.EndedAt == null && !h.IsDeleted,
+            cancellationToken);
+        if (!hasOtherActivePlayback)
+            device.PlayStatus = "Dừng phát bản tin";
         device.UpdatedAt = DateTimeOffset.UtcNow;
+
+        // Persist the device result first so the aggregate synchronizer reads
+        // the terminal history result instead of the previous "Đang phát" row.
+        await _context.SaveChangesAsync(cancellationToken);
+
+        await BroadcastLifecycleStatusSynchronizer.SyncAfterPlaybackResultAsync(
+            _context, broadcast, cancellationToken);
 
         await _context.SaveChangesAsync(cancellationToken);
         return Ok(ApiResponse<bool>.Ok(true, "Báo cáo kết quả phát sóng thành công."));

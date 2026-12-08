@@ -18,11 +18,12 @@ public sealed record DeviceCommandState(
     DateTimeOffset CreatedAt,
     DateTimeOffset? AcknowledgedAt = null,
     string? ErrorMessage = null,
-    int? TargetVolume = null);
+    int? TargetVolume = null,
+    Guid? BroadcastId = null);
 
 public interface IDeviceCommandManager
 {
-    void RegisterCommand(Guid commandId, Guid deviceId, string commandType, string status = "Pending", int? targetVolume = null);
+    void RegisterCommand(Guid commandId, Guid deviceId, string commandType, string status = "Pending", int? targetVolume = null, Guid? broadcastId = null);
     void MarkSent(Guid commandId);
     CommandAckResult ProcessAck(Guid commandId, Guid deviceId, string status, string? errorMessage);
     DeviceCommandState? GetCommand(Guid commandId);
@@ -40,7 +41,7 @@ public sealed class DeviceCommandManager : IDeviceCommandManager
 {
     private readonly ConcurrentDictionary<Guid, DeviceCommandState> _commands = new();
 
-    public void RegisterCommand(Guid commandId, Guid deviceId, string commandType, string status = "Pending", int? targetVolume = null)
+    public void RegisterCommand(Guid commandId, Guid deviceId, string commandType, string status = "Pending", int? targetVolume = null, Guid? broadcastId = null)
     {
         _commands[commandId] = new DeviceCommandState(
             commandId,
@@ -48,7 +49,8 @@ public sealed class DeviceCommandManager : IDeviceCommandManager
             commandType,
             status,
             DateTimeOffset.UtcNow,
-            TargetVolume: targetVolume);
+            TargetVolume: targetVolume,
+            BroadcastId: broadcastId);
     }
 
     public void MarkSent(Guid commandId)
@@ -72,7 +74,7 @@ public sealed class DeviceCommandManager : IDeviceCommandManager
             return CommandAckResult.MismatchDevice;
         }
 
-        if (existing.Status == "Acknowledged" || existing.Status == "Success")
+        if (existing.Status is "Acknowledged" or "Success" or "Failed" or "Rejected")
         {
             return CommandAckResult.Duplicate;
         }

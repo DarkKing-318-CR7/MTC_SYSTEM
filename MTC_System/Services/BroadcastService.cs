@@ -944,7 +944,16 @@ namespace MTC_System.Services
             {
                 try
                 {
-                    await _realtimeDispatcher.DispatchBroadcastToDevicesAsync(broadcast.Id);
+                    var dispatchedCount = await _realtimeDispatcher.DispatchBroadcastToDevicesAsync(broadcast.Id);
+                    // Do not leave an immediate broadcast marked as playing when no device
+                    // actually received a playable command (for example, missing media or
+                    // no eligible/online devices). It remains approved and not yet played.
+                    if (isImmediate && dispatchedCount == 0)
+                    {
+                        broadcast.Status = "Chưa phát";
+                        broadcast.UpdatedAt = DateTimeOffset.UtcNow;
+                        await _context.SaveChangesAsync();
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -2324,7 +2333,7 @@ namespace MTC_System.Services
                     try
                     {
                         var cmdId = Guid.NewGuid();
-                        _commandManager.RegisterCommand(cmdId, devId, "StopBroadcast", "Pending");
+                        _commandManager.RegisterCommand(cmdId, devId, "StopBroadcast", "Pending", broadcastId: broadcast.Id);
                         await _hubContext.Clients.Client(connId).SendAsync("ReceiveCommand", new DeviceCommandEnvelope
                         {
                             CommandId = cmdId,

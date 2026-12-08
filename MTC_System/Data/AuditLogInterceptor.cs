@@ -49,7 +49,16 @@ public sealed class AuditLogInterceptor : SaveChangesInterceptor
             throw new InvalidOperationException("Audit logs are append-only and cannot be modified or deleted.");
 
         var scope = _http.HttpContext;
-        Guid? userId = Guid.TryParse(scope?.User.FindFirstValue(ClaimTypes.NameIdentifier), out var uid) ? uid : null;
+        // Device JWTs use the device ID as NameIdentifier, not a Users row ID.
+        // Keep the audit event and device ID while leaving the nullable UserId FK unset.
+        var isDeviceToken = string.Equals(
+            scope?.User.FindFirstValue("token_type"),
+            "device",
+            StringComparison.OrdinalIgnoreCase);
+        Guid? userId = !isDeviceToken &&
+                       Guid.TryParse(scope?.User.FindFirstValue(ClaimTypes.NameIdentifier), out var uid)
+            ? uid
+            : null;
         Guid? orgId = Guid.TryParse(scope?.User.FindFirstValue("organizationId"), out var oid) ? oid : null;
         Guid? facilityId = Guid.TryParse(scope?.User.FindFirstValue("facilityId"), out var fid) ? fid : null;
         foreach (var entry in context.ChangeTracker.Entries().Where(e => AuditedTypes.Contains(e.Metadata.ClrType) && e.State is EntityState.Added or EntityState.Modified or EntityState.Deleted).ToList())
