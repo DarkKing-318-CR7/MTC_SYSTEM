@@ -206,6 +206,7 @@ builder.Services.AddScoped<ITemplateService, TemplateService>();
 builder.Services.AddScoped<IPlaylistService, PlaylistService>();
 
 // [Dev 3]
+builder.Services.AddScoped<BroadcastScheduleConflictService>();
 builder.Services.AddScoped<IBroadcastService, BroadcastService>();
 builder.Services.AddScoped<ISystemSettingService, SystemSettingService>();
 
@@ -228,7 +229,8 @@ builder.Services.AddScoped<MTC_System.Realtime.IBroadcastRealtimeDispatcher, MTC
 // Background Hosted Services (Heartbeat Timeout Monitor & Broadcast Scheduler)
 builder.Services.AddSingleton<MTC_System.Realtime.DeviceHeartbeatMonitorHostedService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<MTC_System.Realtime.DeviceHeartbeatMonitorHostedService>());
-builder.Services.AddHostedService<MTC_System.Realtime.BroadcastSchedulerHostedService>();
+builder.Services.AddSingleton<MTC_System.Realtime.BroadcastSchedulerHostedService>();
+builder.Services.AddHostedService(services => services.GetRequiredService<MTC_System.Realtime.BroadcastSchedulerHostedService>());
 
 // 5. Swagger UI với nút ổ khóa nhập Bearer Token
 builder.Services.AddEndpointsApiExplorer();

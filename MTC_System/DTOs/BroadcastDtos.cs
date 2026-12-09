@@ -31,6 +31,7 @@ namespace MTC_System.DTOs
 
         public Guid? MediaId { get; set; }
         public Guid? PlaylistId { get; set; }
+        public Guid? TemplateId { get; set; }
 
         [Required(ErrorMessage = "OrganizationId là bắt buộc")]
         public Guid OrganizationId { get; set; }
@@ -38,7 +39,7 @@ namespace MTC_System.DTOs
         [Required(ErrorMessage = "FacilityId là bắt buộc")]
         public Guid FacilityId { get; set; }
 
-        /// <summary>Chế độ phát: "Phát theo lịch" | "Phát ngay sau khi phê duyệt"</summary>
+        /// <summary>Chỉ hỗ trợ "Phát theo lịch".</summary>
         public string PlayMode { get; set; } = "Phát theo lịch";
 
         /// <summary>Cờ cho phép ghi đè (Overwrite = true) khi phát hiện trùng lịch (USR-BRD-02 / Issue #15)</summary>
@@ -46,8 +47,6 @@ namespace MTC_System.DTOs
 
         /// <summary>Lịch phát đi kèm khi tạo bản tin (tùy chọn)</summary>
         public List<CreateBroadcastScheduleDto>? Schedules { get; set; }
-
-        public Guid? CreatedBy { get; set; }
     }
 
     public class UpdateBroadcastDto
@@ -62,7 +61,7 @@ namespace MTC_System.DTOs
         public string BroadcastType { get; set; } = "Thường";
         public int Priority { get; set; } = 2;
 
-        /// <summary>Chế độ phát: "Phát theo lịch" | "Phát ngay sau khi phê duyệt"</summary>
+        /// <summary>Chỉ hỗ trợ "Phát theo lịch".</summary>
         public string PlayMode { get; set; } = "Phát theo lịch";
 
         [Required(ErrorMessage = "Loại nội dung là bắt buộc")]
@@ -70,6 +69,7 @@ namespace MTC_System.DTOs
 
         public Guid? MediaId { get; set; }
         public Guid? PlaylistId { get; set; }
+        public Guid? TemplateId { get; set; }
 
         /// <summary>Cập nhật danh sách lịch phát (tùy chọn)</summary>
         public List<CreateBroadcastScheduleDto>? Schedules { get; set; }
@@ -107,7 +107,20 @@ namespace MTC_System.DTOs
         public string? Reason { get; set; }
     }
 
-    public class BroadcastListResponseDto
+    public abstract class BroadcastActionFlags
+    {
+        // ================= ACTION PERMISSIONS (USR-BRD-01) =================
+        public bool CanEdit { get; set; }
+        public bool CanDelete { get; set; }
+        public bool CanApprove { get; set; }
+        public bool CanReject { get; set; }
+        public bool CanCancel { get; set; }
+        public bool CanPause { get; set; }
+        public bool CanResume { get; set; }
+        public bool IsFromParent { get; set; }
+    }
+
+    public class BroadcastListResponseDto : BroadcastActionFlags
     {
         public Guid Id { get; set; }
         public string BroadcastCode { get; set; } = string.Empty;
@@ -116,7 +129,7 @@ namespace MTC_System.DTOs
         public string BroadcastType { get; set; } = string.Empty;
         public int Priority { get; set; }
         public string Status { get; set; } = string.Empty;
-        public string PlayMode { get; set; } = "Phát theo lịch";
+        public string PlayMode => "Phát theo lịch";
         public string ContentType { get; set; } = string.Empty;
         public Guid OrganizationId { get; set; }
         public Guid FacilityId { get; set; }
@@ -126,8 +139,8 @@ namespace MTC_System.DTOs
         public DateTimeOffset CreatedAt { get; set; }
         public int TotalSchedules { get; set; }
 
-        /// <summary>Hình thức tạo bản tin theo UI: "Bản tin tiêu chuẩn" | "Bản tin nhanh"</summary>
-        public string BroadcastForm { get; set; } = "Bản tin tiêu chuẩn";
+        /// <summary>Hình thức bản tin trả về cho các ứng dụng đang sử dụng trường này.</summary>
+        public string BroadcastForm => "Bản tin tiêu chuẩn";
 
         /// <summary>Hiển thị loại bản tin theo UI: "Tin thường" | "Tin ưu tiên"</summary>
         public string BroadcastTypeDisplay { get; set; } = "Tin thường";
@@ -138,23 +151,17 @@ namespace MTC_System.DTOs
         /// <summary>Khung giờ phát (VD: "12:00:00 - 12:15:00" hoặc "-")</summary>
         public string BroadcastTimes { get; set; } = "-";
 
-        /// <summary>Tên người tạo (VD: "Nguyễn Văn A")</summary>
+        /// <summary>Múi giờ của khoảng ngày và giờ hiển thị ở trên.</summary>
+        public string BroadcastTimezone { get; set; } = "UTC";
+
+        /// <summary>Họ tên người tạo, có thể trống với bản tin cũ thiếu dữ liệu.</summary>
         public string? CreatedByName { get; set; }
         public Guid? CreatedBy { get; set; }
 
-        // ================= ACTION PERMISSIONS (USR-BRD-01) =================
-        public bool CanEdit { get; set; }
-        public bool CanDelete { get; set; }
-        public bool CanApprove { get; set; }
-        public bool CanReject { get; set; }
-        public bool CanCancel { get; set; }
-        public bool CanPause { get; set; }
-        public bool CanResume { get; set; }
-        public bool IsFromParent { get; set; }
         public bool IsPriority => Priority == 1 || BroadcastType == "Khẩn cấp";
     }
 
-    public class BroadcastDetailResponseDto
+    public class BroadcastDetailResponseDto : BroadcastActionFlags
     {
         public Guid Id { get; set; }
         public string BroadcastCode { get; set; } = string.Empty;
@@ -163,31 +170,26 @@ namespace MTC_System.DTOs
         public string BroadcastType { get; set; } = string.Empty;
         public int Priority { get; set; }
         public string Status { get; set; } = string.Empty;
-        public string PlayMode { get; set; } = "Phát theo lịch";
+        public string PlayMode => "Phát theo lịch";
         public bool IsDurationLocked { get; set; } = false;
         public string? RejectionReason { get; set; }
         public string ContentType { get; set; } = string.Empty;
         public Guid? MediaId { get; set; }
         public string? MediaName { get; set; }
         public Guid? PlaylistId { get; set; }
+        public Guid? TemplateId { get; set; }
         public string? PlaylistName { get; set; }
+        public string? TemplateName { get; set; }
         public Guid OrganizationId { get; set; }
         public Guid FacilityId { get; set; }
         public string? FacilityName { get; set; }
         public DateTimeOffset? ApprovedAt { get; set; }
         public Guid? ApprovedBy { get; set; }
         public DateTimeOffset CreatedAt { get; set; }
+        public Guid? CreatedBy { get; set; }
+        public string? CreatedByName { get; set; }
         public DateTimeOffset? UpdatedAt { get; set; }
 
-        // ================= ACTION PERMISSIONS (USR-BRD-01) =================
-        public bool CanEdit { get; set; }
-        public bool CanDelete { get; set; }
-        public bool CanApprove { get; set; }
-        public bool CanReject { get; set; }
-        public bool CanCancel { get; set; }
-        public bool CanPause { get; set; }
-        public bool CanResume { get; set; }
-        public bool IsFromParent { get; set; }
         public bool IsPriority => Priority == 1 || BroadcastType == "Khẩn cấp";
 
         public List<BroadcastScheduleResponseDto> Schedules { get; set; } = new List<BroadcastScheduleResponseDto>();
@@ -204,6 +206,9 @@ namespace MTC_System.DTOs
 
         [Required(ErrorMessage = "Ngày kết thúc phát là bắt buộc")]
         public DateTimeOffset EndDate { get; set; }
+
+        /// <summary>Múi giờ địa phương, ví dụ Asia/Ho_Chi_Minh. Khi có giá trị, ngày bắt đầu/kết thúc là hai mốc chính xác và các khung giờ vẫn dùng UTC.</summary>
+        public string? Timezone { get; set; }
 
         /// <summary>"Không lặp" | "Hàng ngày" | "Theo tuần" | "Theo tháng"</summary>
         public string RepeatType { get; set; } = "Không lặp";
@@ -225,6 +230,7 @@ namespace MTC_System.DTOs
     {
         public DateTimeOffset StartDate { get; set; }
         public DateTimeOffset EndDate { get; set; }
+        public string? Timezone { get; set; }
         public string RepeatType { get; set; } = "Không lặp";
         public string? RepeatDays { get; set; }
         public bool Overwrite { get; set; } = false;
@@ -238,6 +244,8 @@ namespace MTC_System.DTOs
         public Guid BroadcastId { get; set; }
         public DateTimeOffset StartDate { get; set; }
         public DateTimeOffset EndDate { get; set; }
+        public string Timezone { get; set; } = "UTC";
+        public string TimeSlotsTimezone { get; set; } = "UTC";
         public string RepeatType { get; set; } = string.Empty;
         public string? RepeatDays { get; set; }
         public bool IsLocked { get; set; }
@@ -252,9 +260,11 @@ namespace MTC_System.DTOs
 
     public class CreateBroadcastTimeSlotDto
     {
+        /// <summary>Giờ bắt đầu tính theo UTC.</summary>
         [Required(ErrorMessage = "Giờ bắt đầu là bắt buộc")]
         public TimeSpan StartTime { get; set; }
 
+        /// <summary>Giờ kết thúc tính theo UTC.</summary>
         [Required(ErrorMessage = "Giờ kết thúc là bắt buộc")]
         public TimeSpan EndTime { get; set; }
 
@@ -303,6 +313,7 @@ namespace MTC_System.DTOs
         public List<Guid>? DeviceIds { get; set; }
         public DateTimeOffset StartDate { get; set; }
         public DateTimeOffset EndDate { get; set; }
+        public string? Timezone { get; set; }
 
         /// <summary>"Không lặp" | "Lặp hàng ngày" / "Hàng ngày" | "Lặp theo tuần" / "Theo tuần" | "Lặp theo tháng" / "Theo tháng"</summary>
         public string RepeatType { get; set; } = "Không lặp";

@@ -16,6 +16,11 @@ namespace MTC_System.Data.Configurations
             builder.Property(n => n.NotificationType).IsRequired().HasMaxLength(50);
             builder.Property(n => n.TargetOrganizationIds).HasColumnType("text");
 
+            builder.HasOne<Broadcast>()
+                   .WithMany()
+                   .HasForeignKey(notification => notification.BroadcastId)
+                   .OnDelete(DeleteBehavior.Restrict);
+
             // Khóa ngoại sang Organizations (Nullable)
             builder.Property(n => n.OrganizationId).IsRequired(false);
             builder.HasOne<Organization>()

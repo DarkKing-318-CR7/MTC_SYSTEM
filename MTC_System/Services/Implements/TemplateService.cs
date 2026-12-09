@@ -90,6 +90,7 @@ public sealed class TemplateService : ITemplateService
     {
         var template = await FindAsync(id, cancellationToken);
         await EnsureCanAccessAsync(userScope, template.OrganizationId, template.FacilityId, cancellationToken);
+        await EnsureNotInUseAsync(id, cancellationToken);
         if (request.OrganizationId.HasValue && request.OrganizationId.Value != template.OrganizationId)
             throw DeviceModuleException.BadRequest("Không được phép thay đổi tổ chức của Template.");
 
@@ -137,6 +138,7 @@ public sealed class TemplateService : ITemplateService
     {
         var template = await FindAsync(id, cancellationToken);
         await EnsureCanAccessAsync(userScope, template.OrganizationId, template.FacilityId, cancellationToken);
+        await EnsureNotInUseAsync(id, cancellationToken);
         var now = DateTimeOffset.UtcNow;
         template.IsDeleted = true;
         template.UpdatedAt = now;
@@ -148,6 +150,12 @@ public sealed class TemplateService : ITemplateService
             zone.UpdatedBy = userScope.UserId;
         }
         await _db.SaveChangesAsync(cancellationToken);
+    }
+
+    private async Task EnsureNotInUseAsync(Guid templateId, CancellationToken cancellationToken)
+    {
+        if (await _db.Broadcasts.AnyAsync(broadcast => broadcast.TemplateId == templateId && !broadcast.IsDeleted, cancellationToken))
+            throw DeviceModuleException.Conflict("Không thể sửa hoặc xóa bản mẫu đang được sử dụng bởi bản tin.");
     }
 
     private async Task<Template> FindAsync(Guid id, CancellationToken cancellationToken) =>
@@ -192,7 +200,20 @@ public sealed class TemplateService : ITemplateService
                 throw DeviceModuleException.BadRequest("Mỗi TemplateZone phải có tên hợp lệ.");
             if (zone.X < 0 || zone.Y < 0 || zone.ZIndex < 0 || zone.WidthPercent <= 0 || zone.WidthPercent > 100 || zone.HeightPercent <= 0 || zone.HeightPercent > 100)
                 throw DeviceModuleException.BadRequest("Tọa độ, lớp hiển thị và kích thước TemplateZone không hợp lệ.");
-            NormalizeAllowedMediaTypes(zone.AllowedMediaTypes);
+            var allowedTypes = NormalizeAllowedMediaTypes(zone.AllowedMediaTypes);
+            if (zone.MediaId is not Guid mediaId)
+                continue;
+
+            var media = await _db.Media.AsNoTracking().SingleOrDefaultAsync(source => source.Id == mediaId &&
+                source.OrganizationId == organizationId && !source.IsDeleted && source.ApprovalStatus == "Đã duyệt" &&
+                (source.FacilityId == request.FacilityId || _db.SharedMedia.Any(share => share.MediaId == mediaId &&
+                    share.ToFacilityId == request.FacilityId && share.Status == "Đã tiếp nhận" && !share.IsDeleted)), cancellationToken);
+            if (media is null || media.SourceType is MediaSourceMethod.StreamUrl or MediaSourceMethod.FrequencyChannel)
+                throw DeviceModuleException.BadRequest("Bản mẫu chỉ dùng nguồn tin đã duyệt, không gồm phát trực tiếp hoặc tần số.");
+            bool allowed = allowedTypes.Split(',').Contains(media.FileType, StringComparer.OrdinalIgnoreCase) ||
+                (media.SourceType == MediaSourceMethod.UrlDownload && allowedTypes.Split(',').Contains("URL"));
+            if (!allowed)
+                throw DeviceModuleException.BadRequest("Loại nguồn tin không phù hợp với vùng của bản mẫu.");
         }
     }
 
@@ -211,6 +232,7 @@ public sealed class TemplateService : ITemplateService
     private static TemplateZone MapZone(TemplateZoneUpsertRequest request, Guid? userId) => new()
     {
         ZoneName = request.ZoneName.Trim(),
+        MediaId = request.MediaId,
         X = request.X,
         Y = request.Y,
         WidthPercent = request.WidthPercent,
@@ -223,6 +245,7 @@ public sealed class TemplateService : ITemplateService
     private static void ApplyZone(TemplateZone zone, TemplateZoneUpsertRequest request, Guid? userId)
     {
         zone.ZoneName = request.ZoneName.Trim();
+        zone.MediaId = request.MediaId;
         zone.X = request.X;
         zone.Y = request.Y;
         zone.WidthPercent = request.WidthPercent;
@@ -319,6 +342,7 @@ public sealed class TemplateService : ITemplateService
         {
             Id = x.Id,
             ZoneName = x.ZoneName,
+            MediaId = x.MediaId,
             X = x.X,
             Y = x.Y,
             WidthPercent = x.WidthPercent,

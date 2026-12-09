@@ -28,10 +28,10 @@ namespace MTC_System.DTOs
         public string BroadcastMode { get; set; } = "Phát theo cơ sở";
 
         /// <summary>
-        /// Múi giờ tổ chức (VD: "SE Asia Standard Time" hoặc "Asia/Ho_Chi_Minh")
+        /// Múi giờ chuẩn của hệ thống (UTC).
         /// </summary>
         [Required(ErrorMessage = "Múi giờ là bắt buộc")]
-        public string Timezone { get; set; } = "SE Asia Standard Time";
+        public string Timezone { get; set; } = "UTC";
 
         /// <summary>
         /// Cờ xác nhận chỉ hiển thị ở cấp Tổ chức cao nhất
@@ -53,10 +53,10 @@ namespace MTC_System.DTOs
         public string? Username { get; set; }
 
         /// <summary>
-        /// Múi giờ cá nhân người dùng (mặc định "SE Asia Standard Time" - UTC+07:00)
+        /// Múi giờ chuẩn UTC dùng khi hiển thị lịch bản tin.
         /// </summary>
         [Required(ErrorMessage = "Múi giờ cá nhân là bắt buộc")]
-        public string Timezone { get; set; } = "SE Asia Standard Time";
+        public string Timezone { get; set; } = "UTC";
 
         /// <summary>
         /// Chế độ xem bản tin: "Table" (Dạng bảng) | "Calendar" (Dạng lịch)
@@ -88,7 +88,7 @@ namespace MTC_System.DTOs
     /// </summary>
     public class UpdatePersonalSettingRequestDto
     {
-        /// <summary>Múi giờ cá nhân người dùng</summary>
+        /// <summary>Trường tương thích cho ứng dụng cũ. Hệ thống sử dụng UTC.</summary>
         public string? Timezone { get; set; }
 
         /// <summary>Chế độ xem bản tin: "Table" (Dạng bảng) hoặc "Calendar" (Dạng lịch)</summary>

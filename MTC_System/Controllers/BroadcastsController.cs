@@ -10,6 +10,7 @@ using MTC_System.Data;
 using MTC_System.DTOs;
 using MTC_System.Services;
 using MTC_System.Services.Interfaces;
+using MTC_System.Models;
 
 namespace MTC_System.Controllers
 {
@@ -23,19 +24,82 @@ namespace MTC_System.Controllers
     public class BroadcastsController : ControllerBase
     {
         private readonly IBroadcastService _broadcastService;
+        private readonly MyDbContext _db;
+        private Task<BroadcastAccess>? _access;
+        private const string ManageRoles = "ADMINISTRATOR,Administrator,CREATOR,Creator";
 
-        public BroadcastsController(IBroadcastService broadcastService)
+        public BroadcastsController(IBroadcastService broadcastService, MyDbContext db)
         {
             _broadcastService = broadcastService;
+            _db = db;
         }
 
-        private Guid? ResolveEffectiveFacilityId(Guid? requestingFacilityId)
-        {
-            if (requestingFacilityId.HasValue && requestingFacilityId.Value != Guid.Empty)
-                return requestingFacilityId.Value;
+        private bool IsAdministrator => User.IsInRole("ADMINISTRATOR") || User.IsInRole("Administrator");
+        private bool CanManageBroadcasts => IsAdministrator || User.IsInRole("CREATOR") || User.IsInRole("Creator");
+        private bool CanReviewBroadcasts => IsAdministrator || User.IsInRole("APPROVER") || User.IsInRole("Approver");
 
-            var userScope = User.GetUserScope();
-            return userScope.FacilityId;
+        private UserScopeContext GetBroadcastUser()
+        {
+            var user = User.GetUserScope();
+            return user with { IsSystemAdministrator = IsAdministrator && !user.OrganizationId.HasValue };
+        }
+
+        private Task<BroadcastAccess> GetAccessAsync() =>
+            _access ??= BroadcastAccess.LoadAsync(_db, GetBroadcastUser(), HttpContext.RequestAborted);
+
+        private async Task<Broadcast> RequireBroadcastAsync(Guid id, bool write)
+        {
+            var access = await GetAccessAsync();
+            var broadcast = await _db.Broadcasts.AsNoTracking()
+                .SingleOrDefaultAsync(b => b.Id == id && !b.IsDeleted, HttpContext.RequestAborted)
+                ?? throw DeviceModuleException.NotFound("Không tìm thấy bản tin.");
+            RequireOrganization(broadcast.OrganizationId);
+            access.RequireFacility(broadcast.FacilityId, write);
+            return broadcast;
+        }
+
+        private void RequireOrganization(Guid organizationId)
+        {
+            var user = GetBroadcastUser();
+            if ((!user.IsSystemAdministrator && user.OrganizationId != organizationId) || organizationId == Guid.Empty)
+                throw DeviceModuleException.Forbidden("Không có quyền thao tác với bản tin của tổ chức này.");
+        }
+
+        private async Task<Broadcast> RequireScheduleAsync(Guid id)
+        {
+            var schedule = await _db.BroadcastSchedules.AsNoTracking()
+                .SingleOrDefaultAsync(s => s.Id == id && !s.IsDeleted, HttpContext.RequestAborted)
+                ?? throw DeviceModuleException.NotFound("Không tìm thấy lịch phát.");
+            return await RequireBroadcastAsync(schedule.BroadcastId, write: true);
+        }
+
+        private async Task RequireDevicesAsync(BroadcastAccess access, Guid organizationId, Guid facilityId, IEnumerable<Guid> deviceIds)
+        {
+            var ids = deviceIds.Distinct().ToArray();
+            if (ids.Length == 0)
+                return;
+
+            var devices = await _db.Devices.AsNoTracking()
+                .Where(d => ids.Contains(d.Id) && d.OrganizationId == organizationId && !d.IsDeleted)
+                .Select(d => d.FacilityId).ToListAsync(HttpContext.RequestAborted);
+            if (devices.Count != ids.Length || devices.Any(id => !access.CanTargetDevice(facilityId, id)))
+                throw DeviceModuleException.Forbidden("Thiết bị phát phải thuộc cơ sở tạo bản tin hoặc cơ sở cấp dưới đang hoạt động.");
+        }
+
+        private void ApplyRoleFlags(BroadcastActionFlags? flags)
+        {
+            if (flags is null)
+                return;
+
+            bool manage = CanManageBroadcasts;
+            bool review = CanReviewBroadcasts;
+            flags.CanEdit &= manage;
+            flags.CanDelete &= manage;
+            flags.CanApprove &= review;
+            flags.CanReject &= review;
+            flags.CanCancel &= manage;
+            flags.CanPause &= manage;
+            flags.CanResume &= manage;
         }
 
         /// <summary>
@@ -59,16 +123,14 @@ namespace MTC_System.Controllers
             [FromQuery] DateTimeOffset? toDate = null,
             [FromQuery] string? broadcastForm = null)
         {
-            var userScope = User.GetUserScope();
-            if (!userScope.IsSystemAdministrator && userScope.OrganizationId.HasValue)
-            {
-                organizationId = userScope.OrganizationId.Value;
-            }
+            var userScope = GetBroadcastUser();
+            var access = await GetAccessAsync();
+            organizationId = userScope.OrganizationId ?? organizationId;
 
             var effectiveFrom = startDateFrom ?? fromDate;
             var effectiveTo = startDateTo ?? toDate;
 
-            var effectiveFacilityId = ResolveEffectiveFacilityId(requestingFacilityId);
+            var effectiveFacilityId = GetBroadcastUser().FacilityId;
             var res = await _broadcastService.GetListAsync(
                 facilityId,
                 organizationId,
@@ -81,8 +143,11 @@ namespace MTC_System.Controllers
                 deviceId,
                 effectiveFrom,
                 effectiveTo,
-                broadcastForm);
+                broadcastForm,
+                access.ReadableFacilities());
 
+            foreach (var item in res.Data?.Items ?? [])
+                ApplyRoleFlags(item);
             return Ok(res);
         }
 
@@ -93,9 +158,11 @@ namespace MTC_System.Controllers
         [Authorize(Roles = "ADMINISTRATOR,Administrator,CREATOR,Creator,APPROVER,Approver")]
         public async Task<IActionResult> GetById(Guid id, [FromQuery] Guid? requestingFacilityId = null)
         {
-            var effectiveFacilityId = ResolveEffectiveFacilityId(requestingFacilityId);
+            await RequireBroadcastAsync(id, write: false);
+            var effectiveFacilityId = GetBroadcastUser().FacilityId;
             var res = await _broadcastService.GetByIdAsync(id, effectiveFacilityId);
             if (!res.Success) return NotFound(res);
+            ApplyRoleFlags(res.Data);
             return Ok(res);
         }
 
@@ -107,55 +174,36 @@ namespace MTC_System.Controllers
         [Authorize(AuthenticationSchemes = $"{Microsoft.AspNetCore.Authentication.JwtBearer.JwtBearerDefaults.AuthenticationScheme},DeviceBearer")]
         public async Task<IActionResult> GetContent(Guid id, [FromQuery] Guid? requestingFacilityId = null)
         {
-            var effectiveFacilityId = ResolveEffectiveFacilityId(requestingFacilityId);
-            var res = await _broadcastService.GetByIdAsync(id, effectiveFacilityId);
+            bool isDevice = !string.IsNullOrEmpty(User.FindFirst("token_version")?.Value);
+            if (!isDevice)
+            {
+                if (!CanManageBroadcasts && !CanReviewBroadcasts)
+                    return Forbid();
+                await RequireBroadcastAsync(id, write: false);
+            }
+
+            var res = await _broadcastService.GetByIdAsync(id, GetBroadcastUser().FacilityId);
             if (!res.Success || res.Data == null) return NotFound(res);
 
             var broadcast = res.Data;
-
-            // Kiểm tra phân quyền phạm vi tổ chức (Chặn truy cập chéo tổ chức)
-            bool isAdmin = User.IsInRole("ADMINISTRATOR") || User.IsInRole("Administrator");
-            if (!isAdmin)
+            if (isDevice)
             {
-                var tokenVersion = User.FindFirst("token_version")?.Value;
-                if (!string.IsNullOrEmpty(tokenVersion))
+                var deviceIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+                if (!Guid.TryParse(deviceIdClaim, out var deviceId)) return Forbid();
+
+                var device = await _db.Devices.AsNoTracking().FirstOrDefaultAsync(d => d.Id == deviceId && !d.IsDeleted);
+                if (device == null || device.OrganizationId != broadcast.OrganizationId || !device.ActiveStatus || !device.IsActivated)
+                    return Forbid();
+
+                bool isAssigned = await _db.BroadcastDevices.AsNoTracking().AnyAsync(bd =>
+                    bd.DeviceId == device.Id && !bd.IsDeleted &&
+                    _db.BroadcastSchedules.Any(s => s.Id == bd.BroadcastScheduleId && s.BroadcastId == broadcast.Id && !s.IsDeleted));
+
+                if (!isAssigned)
                 {
-                    // Caller là Device
-                    var deviceIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
-                    if (!Guid.TryParse(deviceIdClaim, out var deviceId)) return Forbid();
-
-                    var dbContext = HttpContext.RequestServices.GetRequiredService<MyDbContext>();
-                    var device = await dbContext.Devices.AsNoTracking().FirstOrDefaultAsync(d => d.Id == deviceId && !d.IsDeleted);
-                    if (device == null || device.OrganizationId != broadcast.OrganizationId || !device.ActiveStatus || !device.IsActivated)
+                    var mediaService = HttpContext.RequestServices.GetRequiredService<IMediaService>();
+                    if (!await mediaService.CanAccessFacilityAsync(device.OrganizationId, broadcast.FacilityId, device.FacilityId, HttpContext.RequestAborted))
                         return Forbid();
-
-                    bool isAssigned = await dbContext.BroadcastDevices.AsNoTracking().AnyAsync(bd =>
-                        bd.DeviceId == device.Id && !bd.IsDeleted &&
-                        dbContext.BroadcastSchedules.Any(s => s.Id == bd.BroadcastScheduleId && s.BroadcastId == broadcast.Id && !s.IsDeleted));
-
-                    if (!isAssigned)
-                    {
-                        var mediaService = HttpContext.RequestServices.GetRequiredService<IMediaService>();
-                        bool canAccessFacility = await mediaService.CanAccessFacilityAsync(device.OrganizationId, broadcast.FacilityId, device.FacilityId, HttpContext.RequestAborted);
-                        if (!canAccessFacility)
-                            return Forbid();
-                    }
-                }
-                else
-                {
-                    // Caller là User
-                    var orgClaim = User.FindFirst("organizationId")?.Value;
-                    if (!Guid.TryParse(orgClaim, out var userOrgId) || userOrgId != broadcast.OrganizationId)
-                        return Forbid();
-
-                    var facClaim = User.FindFirst("facilityId")?.Value;
-                    if (!string.IsNullOrWhiteSpace(facClaim) && Guid.TryParse(facClaim, out var userFacilityId))
-                    {
-                        var mediaService = HttpContext.RequestServices.GetRequiredService<IMediaService>();
-                        bool canAccessFacility = await mediaService.CanAccessFacilityAsync(userOrgId, userFacilityId, broadcast.FacilityId, HttpContext.RequestAborted);
-                        if (!canAccessFacility)
-                            return Forbid();
-                    }
                 }
             }
 
@@ -171,6 +219,7 @@ namespace MTC_System.Controllers
                 broadcastCode = broadcast.BroadcastCode,
                 mediaId = broadcast.MediaId,
                 playlistId = broadcast.PlaylistId,
+                templateId = broadcast.TemplateId,
                 status = broadcast.Status
             }, "Nội dung phát sóng của bản tin."));
         }
@@ -182,7 +231,10 @@ namespace MTC_System.Controllers
         [Authorize(Roles = "ADMINISTRATOR,Administrator,CREATOR,Creator")]
         public async Task<IActionResult> Create([FromBody] CreateBroadcastDto dto)
         {
-            var userScope = User.GetUserScope();
+            var userScope = GetBroadcastUser();
+            if (User.Identity?.IsAuthenticated != true || userScope.UserId is not Guid creatorId || creatorId == Guid.Empty)
+                throw DeviceModuleException.Unauthorized("Không xác định được tài khoản tạo bản tin.");
+
             if (dto.OrganizationId == Guid.Empty && userScope.OrganizationId.HasValue)
             {
                 dto.OrganizationId = userScope.OrganizationId.Value;
@@ -192,7 +244,13 @@ namespace MTC_System.Controllers
                 dto.FacilityId = userScope.FacilityId.Value;
             }
 
-            var res = await _broadcastService.CreateAsync(dto);
+            var access = await GetAccessAsync();
+            RequireOrganization(dto.OrganizationId);
+            access.RequireFacility(dto.FacilityId, write: true);
+            await RequireDevicesAsync(access, dto.OrganizationId, dto.FacilityId,
+                (dto.Schedules ?? []).SelectMany(s => s.DeviceIds ?? []));
+            var res = await _broadcastService.CreateAsync(dto, creatorId);
+            ApplyRoleFlags(res.Data);
             if (!res.Success) return BadRequest(res);
             return CreatedAtAction(nameof(GetById), new { id = res.Data!.Id }, res);
         }
@@ -205,12 +263,19 @@ namespace MTC_System.Controllers
         [Authorize(Roles = "ADMINISTRATOR,Administrator,CREATOR,Creator,APPROVER,Approver")]
         public async Task<IActionResult> CheckConflict([FromBody] CheckConflictRequestDto dto)
         {
-            var userScope = User.GetUserScope();
+            var userScope = GetBroadcastUser();
             if (dto.OrganizationId == Guid.Empty && userScope.OrganizationId.HasValue)
             {
                 dto.OrganizationId = userScope.OrganizationId.Value;
             }
 
+            if (dto.FacilityId == Guid.Empty && userScope.FacilityId.HasValue)
+                dto.FacilityId = userScope.FacilityId.Value;
+
+            var access = await GetAccessAsync();
+            RequireOrganization(dto.OrganizationId);
+            access.RequireFacility(dto.FacilityId, write: true);
+            await RequireDevicesAsync(access, dto.OrganizationId, dto.FacilityId, dto.DeviceIds ?? []);
             var res = await _broadcastService.CheckConflictApiAsync(dto);
             return Ok(res);
         }
@@ -222,9 +287,13 @@ namespace MTC_System.Controllers
         [Authorize(Roles = "ADMINISTRATOR,Administrator,CREATOR,Creator")]
         public async Task<IActionResult> Update(Guid id, [FromBody] UpdateBroadcastDto dto, [FromQuery] Guid? requestingFacilityId = null)
         {
-            var effectiveFacilityId = ResolveEffectiveFacilityId(requestingFacilityId);
-            var res = await _broadcastService.UpdateAsync(id, dto, effectiveFacilityId);
+            var broadcast = await RequireBroadcastAsync(id, write: true);
+            await RequireDevicesAsync(await GetAccessAsync(), broadcast.OrganizationId, broadcast.FacilityId,
+                (dto.Schedules ?? []).SelectMany(schedule => schedule.DeviceIds ?? []));
+            var effectiveFacilityId = GetBroadcastUser().FacilityId;
+            var res = await _broadcastService.UpdateAsync(id, dto, effectiveFacilityId, GetBroadcastUser().UserId);
             if (!res.Success) return BadRequest(res);
+            ApplyRoleFlags(res.Data);
             return Ok(res);
         }
 
@@ -235,8 +304,9 @@ namespace MTC_System.Controllers
         [Authorize(Roles = "ADMINISTRATOR,Administrator,CREATOR,Creator")]
         public async Task<IActionResult> Delete(Guid id, [FromQuery] Guid? requestingFacilityId = null)
         {
-            var effectiveFacilityId = ResolveEffectiveFacilityId(requestingFacilityId);
-            var res = await _broadcastService.DeleteAsync(id, effectiveFacilityId);
+            await RequireBroadcastAsync(id, write: true);
+            var effectiveFacilityId = GetBroadcastUser().FacilityId;
+            var res = await _broadcastService.DeleteAsync(id, effectiveFacilityId, GetBroadcastUser().UserId);
             if (!res.Success) return BadRequest(res);
             return Ok(res);
         }
@@ -248,15 +318,11 @@ namespace MTC_System.Controllers
         [Authorize(Roles = "ADMINISTRATOR,Administrator,APPROVER,Approver")]
         public async Task<IActionResult> Approve(Guid id, [FromBody] ApproveBroadcastDto dto, [FromQuery] Guid? requestingFacilityId = null)
         {
-            var userScope = User.GetUserScope();
-            if (!dto.ApprovedBy.HasValue && userScope.UserId.HasValue)
-            {
-                dto.ApprovedBy = userScope.UserId;
-            }
-
-            var effectiveFacilityId = ResolveEffectiveFacilityId(requestingFacilityId);
-            var res = await _broadcastService.ApproveAsync(id, dto, effectiveFacilityId);
+            await RequireBroadcastAsync(id, write: true);
+            var user = GetBroadcastUser();
+            var res = await _broadcastService.ApproveAsync(id, dto, user.FacilityId, user.UserId);
             if (!res.Success) return BadRequest(res);
+            ApplyRoleFlags(res.Data);
             return Ok(res);
         }
 
@@ -267,15 +333,11 @@ namespace MTC_System.Controllers
         [Authorize(Roles = "ADMINISTRATOR,Administrator,APPROVER,Approver")]
         public async Task<IActionResult> Reject(Guid id, [FromBody] RejectBroadcastDto dto, [FromQuery] Guid? requestingFacilityId = null)
         {
-            var userScope = User.GetUserScope();
-            if (!dto.RejectedBy.HasValue && userScope.UserId.HasValue)
-            {
-                dto.RejectedBy = userScope.UserId;
-            }
-
-            var effectiveFacilityId = ResolveEffectiveFacilityId(requestingFacilityId);
-            var res = await _broadcastService.RejectAsync(id, dto, effectiveFacilityId);
+            await RequireBroadcastAsync(id, write: true);
+            var user = GetBroadcastUser();
+            var res = await _broadcastService.RejectAsync(id, dto, user.FacilityId, user.UserId);
             if (!res.Success) return BadRequest(res);
+            ApplyRoleFlags(res.Data);
             return Ok(res);
         }
 
@@ -283,11 +345,12 @@ namespace MTC_System.Controllers
         /// USR-BRD-08: Hủy bản tin (Chỉ hủy bản tin Đã duyệt)
         /// </summary>
         [HttpPost("{id}/cancel")]
-        [Authorize(Roles = "ADMINISTRATOR,Administrator,APPROVER,Approver,CREATOR,Creator")]
+        [Authorize(Roles = ManageRoles)]
         public async Task<IActionResult> Cancel(Guid id, [FromBody] CancelBroadcastDto dto, [FromQuery] Guid? requestingFacilityId = null)
         {
-            var effectiveFacilityId = ResolveEffectiveFacilityId(requestingFacilityId);
-            var res = await _broadcastService.CancelAsync(id, dto, effectiveFacilityId);
+            await RequireBroadcastAsync(id, write: true);
+            var effectiveFacilityId = GetBroadcastUser().FacilityId;
+            var res = await _broadcastService.CancelAsync(id, dto, effectiveFacilityId, GetBroadcastUser().UserId);
             if (!res.Success) return BadRequest(res);
             return Ok(res);
         }
@@ -296,12 +359,14 @@ namespace MTC_System.Controllers
         /// USR-BRD-09: Dừng phát (Chỉ với bản tin Đang phát; không áp dụng cho bản tin ưu tiên)
         /// </summary>
         [HttpPost("{id}/pause")]
-        [Authorize(Roles = "ADMINISTRATOR,Administrator,APPROVER,Approver,CREATOR,Creator")]
+        [Authorize(Roles = ManageRoles)]
         public async Task<IActionResult> Pause(Guid id, [FromBody] PauseBroadcastDto dto, [FromQuery] Guid? requestingFacilityId = null)
         {
-            var effectiveFacilityId = ResolveEffectiveFacilityId(requestingFacilityId);
-            var res = await _broadcastService.PauseAsync(id, dto, effectiveFacilityId);
+            await RequireBroadcastAsync(id, write: true);
+            var effectiveFacilityId = GetBroadcastUser().FacilityId;
+            var res = await _broadcastService.PauseAsync(id, dto, effectiveFacilityId, GetBroadcastUser().UserId);
             if (!res.Success) return BadRequest(res);
+            ApplyRoleFlags(res.Data);
             return Ok(res);
         }
 
@@ -309,12 +374,14 @@ namespace MTC_System.Controllers
         /// USR-BRD-10: Tiếp tục phát (Chỉ với bản tin Tạm ngưng; không áp dụng cho bản tin ưu tiên)
         /// </summary>
         [HttpPost("{id}/resume")]
-        [Authorize(Roles = "ADMINISTRATOR,Administrator,APPROVER,Approver,CREATOR,Creator")]
+        [Authorize(Roles = ManageRoles)]
         public async Task<IActionResult> Resume(Guid id, [FromQuery] Guid? requestingFacilityId = null)
         {
-            var effectiveFacilityId = ResolveEffectiveFacilityId(requestingFacilityId);
-            var res = await _broadcastService.ResumeAsync(id, effectiveFacilityId);
+            await RequireBroadcastAsync(id, write: true);
+            var effectiveFacilityId = GetBroadcastUser().FacilityId;
+            var res = await _broadcastService.ResumeAsync(id, effectiveFacilityId, GetBroadcastUser().UserId);
             if (!res.Success) return BadRequest(res);
+            ApplyRoleFlags(res.Data);
             return Ok(res);
         }
 
@@ -337,13 +404,14 @@ namespace MTC_System.Controllers
             [FromQuery] DateTimeOffset? toDate = null,
             [FromQuery] string? broadcastForm = null)
         {
-            var userScope = User.GetUserScope();
+            var userScope = GetBroadcastUser();
             if (!userScope.FacilityId.HasValue && !userScope.IsSystemAdministrator)
             {
                 return BadRequest(ApiResponse<object>.Fail("Người dùng không thuộc cơ sở nào!"));
             }
 
             var facilityId = userScope.FacilityId ?? Guid.Empty;
+            (await GetAccessAsync()).RequireFacility(facilityId, write: true);
             var effectiveFrom = startDateFrom ?? fromDate;
             var effectiveTo = startDateTo ?? toDate;
 
@@ -383,6 +451,7 @@ namespace MTC_System.Controllers
             [FromQuery] DateTimeOffset? toDate = null,
             [FromQuery] string? broadcastForm = null)
         {
+            (await GetAccessAsync()).RequireFacility(parentFacilityId, write: true);
             var effectiveFrom = startDateFrom ?? fromDate;
             var effectiveTo = startDateTo ?? toDate;
 
@@ -411,8 +480,11 @@ namespace MTC_System.Controllers
             Guid parentFacilityId,
             Guid broadcastId)
         {
+            (await GetAccessAsync()).RequireFacility(parentFacilityId, write: true);
+            await RequireBroadcastAsync(broadcastId, write: false);
             var res = await _broadcastService.GetSubFacilityBroadcastDetailAsync(parentFacilityId, broadcastId);
             if (!res.Success) return NotFound(res);
+            ApplyRoleFlags(res.Data);
             return Ok(res);
         }
 
@@ -427,7 +499,8 @@ namespace MTC_System.Controllers
         [Authorize(Roles = "ADMINISTRATOR,Administrator,CREATOR,Creator,APPROVER,Approver")]
         public async Task<IActionResult> GetSchedules(Guid id)
         {
-            var res = await _broadcastService.GetSchedulesAsync(id);
+            await RequireBroadcastAsync(id, write: false);
+            var res = await _broadcastService.GetSchedulesAsync(id, GetBroadcastUser().FacilityId);
             return Ok(res);
         }
 
@@ -438,7 +511,10 @@ namespace MTC_System.Controllers
         [Authorize(Roles = "ADMINISTRATOR,Administrator,CREATOR,Creator")]
         public async Task<IActionResult> AddSchedule(Guid id, [FromBody] CreateBroadcastScheduleDto dto)
         {
-            var res = await _broadcastService.AddScheduleAsync(id, dto);
+            var broadcast = await RequireBroadcastAsync(id, write: true);
+            await RequireDevicesAsync(await GetAccessAsync(), broadcast.OrganizationId, broadcast.FacilityId, dto.DeviceIds ?? []);
+            var user = GetBroadcastUser();
+            var res = await _broadcastService.AddScheduleAsync(id, dto, user.UserId, user.FacilityId);
             if (!res.Success) return BadRequest(res);
             return Ok(res);
         }
@@ -450,7 +526,10 @@ namespace MTC_System.Controllers
         [Authorize(Roles = "ADMINISTRATOR,Administrator,CREATOR,Creator")]
         public async Task<IActionResult> UpdateSchedule(Guid scheduleId, [FromBody] UpdateBroadcastScheduleDto dto)
         {
-            var res = await _broadcastService.UpdateScheduleAsync(scheduleId, dto);
+            var broadcast = await RequireScheduleAsync(scheduleId);
+            await RequireDevicesAsync(await GetAccessAsync(), broadcast.OrganizationId, broadcast.FacilityId, dto.DeviceIds ?? []);
+            var user = GetBroadcastUser();
+            var res = await _broadcastService.UpdateScheduleAsync(scheduleId, dto, user.UserId, user.FacilityId);
             if (!res.Success) return BadRequest(res);
             return Ok(res);
         }
@@ -462,7 +541,9 @@ namespace MTC_System.Controllers
         [Authorize(Roles = "ADMINISTRATOR,Administrator,CREATOR,Creator")]
         public async Task<IActionResult> DeleteSchedule(Guid scheduleId)
         {
-            var res = await _broadcastService.DeleteScheduleAsync(scheduleId);
+            await RequireScheduleAsync(scheduleId);
+            var user = GetBroadcastUser();
+            var res = await _broadcastService.DeleteScheduleAsync(scheduleId, user.UserId, user.FacilityId);
             if (!res.Success) return BadRequest(res);
             return Ok(res);
         }

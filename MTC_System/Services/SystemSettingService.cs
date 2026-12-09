@@ -4,6 +4,7 @@ using System.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using MTC_System.Common;
 using MTC_System.Data;
 using MTC_System.DTOs;
@@ -11,30 +12,54 @@ using MTC_System.Models;
 
 namespace MTC_System.Services
 {
+    /// <summary>
+    /// Khóa cấu hình dùng chung (trước đây bị lặp ở SystemSettingService và BroadcastScheduleConflictService).
+    /// </summary>
+    internal static class SystemSettingKeys
+    {
+        public const string BroadcastMode = "BROADCAST_MODE";
+        public const string Timezone = "TIMEZONE";
+        public const string UserSettingPrefix = "USER_SETTING_";
+
+        public const string DefaultBroadcastMode = "Phát theo cơ sở";
+        public const string DeviceBroadcastMode = "Phát theo thiết bị";
+        public const string UtcTimezone = "UTC";
+    }
+
     public class SystemSettingService : ISystemSettingService
     {
-        private const string KEY_BROADCAST_MODE = "BROADCAST_MODE";
-        private const string KEY_TIMEZONE = "TIMEZONE";
-        private const string PREFIX_USER_SETTING = "USER_SETTING_";
-
         private readonly MyDbContext _context;
+        private readonly ILogger<SystemSettingService>? _logger;
 
-        public SystemSettingService(MyDbContext context)
+        public SystemSettingService(MyDbContext context, ILogger<SystemSettingService>? logger = null)
         {
             _context = context;
+            _logger = logger;
         }
 
-        public async Task<ApiResponse<List<SystemSettingResponseDto>>> GetByOrganizationAsync(Guid organizationId)
+        // callerOrganizationId lấy từ token. Nếu có giá trị và không phải system admin thì phải trùng organizationId.
+        private static bool CanAccessOrganization(Guid organizationId, Guid? callerOrganizationId, bool isSystemAdmin) =>
+            isSystemAdmin || !callerOrganizationId.HasValue || callerOrganizationId.Value == organizationId;
+
+        public async Task<ApiResponse<List<SystemSettingResponseDto>>> GetByOrganizationAsync(
+            Guid organizationId,
+            Guid? callerOrganizationId = null,
+            bool isSystemAdmin = false)
         {
+            if (!CanAccessOrganization(organizationId, callerOrganizationId, isSystemAdmin))
+                return ApiResponse<List<SystemSettingResponseDto>>.Fail("Bạn không có quyền xem thiết lập của tổ chức này!");
+
+            // Không trả cấu hình cá nhân (USER_SETTING_*) của người dùng khác.
             var settings = await _context.SystemSettings
                 .AsNoTracking()
-                .Where(s => s.OrganizationId == organizationId && !s.IsDeleted)
+                .Where(s => s.OrganizationId == organizationId && !s.IsDeleted &&
+                            !s.SettingKey.StartsWith(SystemSettingKeys.UserSettingPrefix))
                 .Select(s => new SystemSettingResponseDto
                 {
                     Id = s.Id,
                     OrganizationId = s.OrganizationId,
                     SettingKey = s.SettingKey,
-                    SettingValue = s.SettingValue,
+                    SettingValue = s.SettingKey == SystemSettingKeys.Timezone ? SystemSettingKeys.UtcTimezone : s.SettingValue,
                     Description = s.Description
                 })
                 .ToListAsync();
@@ -45,7 +70,8 @@ namespace MTC_System.Services
         public async Task<ApiResponse<OrganizationBroadcastSettingDto>> GetBroadcastSettingAsync(
             Guid organizationId,
             Guid? requestingFacilityId = null,
-            bool isSystemAdmin = false)
+            bool isSystemAdmin = false,
+            Guid? callerOrganizationId = null)
         {
             // QUY TẮC: "Chỉ hiển thị ở cấp Tổ chức cao nhất và áp dụng cho toàn bộ tổ chức"
             if (requestingFacilityId.HasValue && !isSystemAdmin)
@@ -54,24 +80,28 @@ namespace MTC_System.Services
                     "Thiết lập hệ thống chỉ hiển thị ở cấp Tổ chức cao nhất và áp dụng cho toàn bộ tổ chức. Tài khoản cấp cơ sở không có quyền truy cập!");
             }
 
-            var org = await _context.Organizations.FirstOrDefaultAsync(o => o.Id == organizationId && !o.IsDeleted);
+            if (!CanAccessOrganization(organizationId, callerOrganizationId, isSystemAdmin))
+                return ApiResponse<OrganizationBroadcastSettingDto>.Fail("Bạn không có quyền xem thiết lập của tổ chức này!");
+
+            var org = await _context.Organizations.AsNoTracking().FirstOrDefaultAsync(o => o.Id == organizationId && !o.IsDeleted);
             if (org == null)
             {
                 return ApiResponse<OrganizationBroadcastSettingDto>.Fail("Tổ chức không tồn tại!");
             }
 
-            var settings = await _context.SystemSettings
+            var broadcastMode = await _context.SystemSettings
                 .AsNoTracking()
                 .Where(s => s.OrganizationId == organizationId && !s.IsDeleted &&
-                           (s.SettingKey == KEY_BROADCAST_MODE || s.SettingKey == KEY_TIMEZONE))
-                .ToDictionaryAsync(s => s.SettingKey, s => s.SettingValue);
+                           s.SettingKey == SystemSettingKeys.BroadcastMode)
+                .Select(s => s.SettingValue)
+                .FirstOrDefaultAsync();
 
             var result = new OrganizationBroadcastSettingDto
             {
                 OrganizationId = org.Id,
                 OrganizationName = org.OrganizationName,
-                BroadcastMode = settings.TryGetValue(KEY_BROADCAST_MODE, out var mode) ? mode : "Phát theo cơ sở",
-                Timezone = settings.TryGetValue(KEY_TIMEZONE, out var tz) ? tz : "SE Asia Standard Time",
+                BroadcastMode = broadcastMode ?? SystemSettingKeys.DefaultBroadcastMode,
+                Timezone = SystemSettingKeys.UtcTimezone,
                 IsRootOrganizationLevel = true,
                 CanEdit = true
             };
@@ -83,7 +113,8 @@ namespace MTC_System.Services
             Guid organizationId,
             OrganizationBroadcastSettingDto dto,
             Guid? requestingFacilityId = null,
-            bool isSystemAdmin = false)
+            bool isSystemAdmin = false,
+            Guid? callerOrganizationId = null)
         {
             // QUY TẮC: "Chỉ hiển thị ở cấp Tổ chức cao nhất và áp dụng cho toàn bộ tổ chức"
             if (requestingFacilityId.HasValue && !isSystemAdmin)
@@ -91,6 +122,10 @@ namespace MTC_System.Services
                 return ApiResponse<OrganizationBroadcastSettingDto>.Fail(
                     "Thiết lập hệ thống chỉ được phép cấu hình ở cấp Tổ chức cao nhất. Tài khoản cấp cơ sở không có quyền cập nhật!");
             }
+
+            // Chỉ được cập nhật thiết lập của chính tổ chức mình (trừ system admin).
+            if (!CanAccessOrganization(organizationId, callerOrganizationId, isSystemAdmin))
+                return ApiResponse<OrganizationBroadcastSettingDto>.Fail("Bạn không có quyền cập nhật thiết lập của tổ chức này!");
 
             var org = await _context.Organizations.FirstOrDefaultAsync(o => o.Id == organizationId && !o.IsDeleted);
             if (org == null)
@@ -100,13 +135,13 @@ namespace MTC_System.Services
 
             var rawMode = dto.BroadcastMode?.Trim() ?? string.Empty;
             string normalizedMode;
-            if (rawMode.Equals("Phát theo cơ sở", StringComparison.OrdinalIgnoreCase))
+            if (rawMode.Equals(SystemSettingKeys.DefaultBroadcastMode, StringComparison.OrdinalIgnoreCase))
             {
-                normalizedMode = "Phát theo cơ sở";
+                normalizedMode = SystemSettingKeys.DefaultBroadcastMode;
             }
-            else if (rawMode.Equals("Phát theo thiết bị", StringComparison.OrdinalIgnoreCase))
+            else if (rawMode.Equals(SystemSettingKeys.DeviceBroadcastMode, StringComparison.OrdinalIgnoreCase))
             {
-                normalizedMode = "Phát theo thiết bị";
+                normalizedMode = SystemSettingKeys.DeviceBroadcastMode;
             }
             else
             {
@@ -114,22 +149,36 @@ namespace MTC_System.Services
                     "Chế độ tạo bản tin không hợp lệ! Chỉ chấp nhận 'Phát theo cơ sở' hoặc 'Phát theo thiết bị'.");
             }
 
-            var timezone = dto.Timezone?.Trim();
-            if (string.IsNullOrWhiteSpace(timezone))
+            var modeSetting = await _context.SystemSettings
+                .FirstOrDefaultAsync(s => s.OrganizationId == organizationId && s.SettingKey == SystemSettingKeys.BroadcastMode && !s.IsDeleted);
+            var tzSetting = await _context.SystemSettings
+                .FirstOrDefaultAsync(s => s.OrganizationId == organizationId && s.SettingKey == SystemSettingKeys.Timezone && !s.IsDeleted);
+
+            var currentMode = modeSetting?.SettingValue ?? SystemSettingKeys.DefaultBroadcastMode;
+            bool modeChanged = !string.Equals(currentMode, normalizedMode, StringComparison.Ordinal);
+
+            if (modeChanged)
             {
-                timezone = "SE Asia Standard Time";
+                var now = DateTimeOffset.UtcNow;
+                bool hasActiveBroadcasts = await _context.Broadcasts.AsNoTracking().AnyAsync(b =>
+                    b.OrganizationId == organizationId && !b.IsDeleted &&
+                    (b.Status == "Chờ duyệt" || Broadcast.ApprovedStatuses.Contains(b.Status)) &&
+                    b.Schedules.Any(s => !s.IsDeleted && s.EndDate >= now));
+                if (hasActiveBroadcasts)
+                {
+                    return ApiResponse<OrganizationBroadcastSettingDto>.Fail(
+                        "Không thể đổi chế độ tạo bản tin khi tổ chức còn bản tin Chờ duyệt/Đã duyệt chưa kết thúc. " +
+                        "Hãy hủy hoặc chờ các bản tin này kết thúc trước.");
+                }
             }
 
             // 1. Cập nhật BROADCAST_MODE
-            var modeSetting = await _context.SystemSettings
-                .FirstOrDefaultAsync(s => s.OrganizationId == organizationId && s.SettingKey == KEY_BROADCAST_MODE && !s.IsDeleted);
-
             if (modeSetting == null)
             {
                 _context.SystemSettings.Add(new SystemSetting
                 {
                     OrganizationId = organizationId,
-                    SettingKey = KEY_BROADCAST_MODE,
+                    SettingKey = SystemSettingKeys.BroadcastMode,
                     SettingValue = normalizedMode,
                     Description = "Chế độ tạo bản tin: Phát theo cơ sở hoặc Phát theo thiết bị (Cấp tổ chức cao nhất)",
                     CreatedAt = DateTimeOffset.UtcNow
@@ -142,23 +191,21 @@ namespace MTC_System.Services
             }
 
             // 2. Cập nhật TIMEZONE
-            var tzSetting = await _context.SystemSettings
-                .FirstOrDefaultAsync(s => s.OrganizationId == organizationId && s.SettingKey == KEY_TIMEZONE && !s.IsDeleted);
-
             if (tzSetting == null)
             {
                 _context.SystemSettings.Add(new SystemSetting
                 {
                     OrganizationId = organizationId,
-                    SettingKey = KEY_TIMEZONE,
-                    SettingValue = timezone,
-                    Description = "Múi giờ chuẩn của tổ chức (Cấp tổ chức cao nhất)",
+                    SettingKey = SystemSettingKeys.Timezone,
+                    SettingValue = SystemSettingKeys.UtcTimezone,
+                    Description = "Múi giờ chuẩn UTC của hệ thống",
                     CreatedAt = DateTimeOffset.UtcNow
                 });
             }
             else
             {
-                tzSetting.SettingValue = timezone;
+                tzSetting.SettingValue = SystemSettingKeys.UtcTimezone;
+                tzSetting.Description = "Múi giờ chuẩn UTC của hệ thống";
                 tzSetting.UpdatedAt = DateTimeOffset.UtcNow;
             }
 
@@ -169,7 +216,7 @@ namespace MTC_System.Services
                 OrganizationId = org.Id,
                 OrganizationName = org.OrganizationName,
                 BroadcastMode = normalizedMode,
-                Timezone = timezone,
+                Timezone = SystemSettingKeys.UtcTimezone,
                 IsRootOrganizationLevel = true,
                 CanEdit = true
             };
@@ -177,9 +224,13 @@ namespace MTC_System.Services
             return ApiResponse<OrganizationBroadcastSettingDto>.Ok(updatedResult, "Cập nhật thiết lập hệ thống tổ chức thành công");
         }
 
-        public async Task<ApiResponse<UserPersonalSettingDto>> GetUserPersonalSettingAsync(Guid userId)
+        public async Task<ApiResponse<UserPersonalSettingDto>> GetUserPersonalSettingAsync(Guid userId, Guid? callerUserId = null)
         {
-            var user = await _context.Users.FirstOrDefaultAsync(u => u.Id == userId && !u.IsDeleted);
+            // Chỉ được xem cấu hình cá nhân của chính mình.
+            if (callerUserId.HasValue && callerUserId.Value != userId)
+                return ApiResponse<UserPersonalSettingDto>.Fail("Bạn chỉ được xem cấu hình cá nhân của chính mình!");
+
+            var user = await _context.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == userId && !u.IsDeleted);
             if (user == null)
             {
                 return ApiResponse<UserPersonalSettingDto>.Fail("Người dùng không tồn tại!");
@@ -187,7 +238,7 @@ namespace MTC_System.Services
 
             var displayName = !string.IsNullOrWhiteSpace(user.FullName) ? user.FullName : user.Username;
 
-            var settingKey = $"{PREFIX_USER_SETTING}{userId}";
+            var settingKey = $"{SystemSettingKeys.UserSettingPrefix}{userId}";
             var setting = await _context.SystemSettings
                 .AsNoTracking()
                 .FirstOrDefaultAsync(s => s.SettingKey == settingKey && !s.IsDeleted);
@@ -201,12 +252,14 @@ namespace MTC_System.Services
                     {
                         parsed.UserId = userId;
                         parsed.Username = displayName;
+                        parsed.Timezone = SystemSettingKeys.UtcTimezone;
                         return ApiResponse<UserPersonalSettingDto>.Ok(parsed);
                     }
                 }
-                catch
+                catch (JsonException error)
                 {
-                    // Fallback to default
+                    // Dữ liệu cấu hình hỏng: ghi log và dùng giá trị mặc định thay vì nuốt lỗi âm thầm.
+                    _logger?.LogWarning(error, "Cấu hình cá nhân của người dùng {UserId} không đọc được, dùng mặc định.", userId);
                 }
             }
 
@@ -214,13 +267,17 @@ namespace MTC_System.Services
             {
                 UserId = userId,
                 Username = displayName,
-                Timezone = "SE Asia Standard Time",
+                Timezone = SystemSettingKeys.UtcTimezone,
                 BroadcastViewMode = "Table"
             });
         }
 
-        public async Task<ApiResponse<UserPersonalSettingDto>> UpdateUserPersonalSettingAsync(UserPersonalSettingDto dto)
+        public async Task<ApiResponse<UserPersonalSettingDto>> UpdateUserPersonalSettingAsync(UserPersonalSettingDto dto, Guid? callerUserId = null)
         {
+            // Không cho sửa cấu hình cá nhân của người khác.
+            if (callerUserId.HasValue && callerUserId.Value != dto.UserId)
+                return ApiResponse<UserPersonalSettingDto>.Fail("Bạn chỉ được cập nhật cấu hình cá nhân của chính mình!");
+
             var user = await _context.Users.FirstOrDefaultAsync(u => u.Id == dto.UserId && !u.IsDeleted);
             if (user == null)
             {
@@ -251,24 +308,24 @@ namespace MTC_System.Services
             }
 
             dto.BroadcastViewMode = normalizedViewMode;
-            if (string.IsNullOrWhiteSpace(dto.Timezone))
-            {
-                dto.Timezone = "SE Asia Standard Time";
-            }
+            dto.Timezone = SystemSettingKeys.UtcTimezone;
 
             var orgId = user.OrganizationId ?? Guid.Empty;
             if (orgId == Guid.Empty)
             {
-                var firstOrg = await _context.Organizations.FirstOrDefaultAsync(o => !o.IsDeleted);
+                // Tài khoản cấp hệ thống không thuộc tổ chức nào: dùng tổ chức đầu tiên theo thứ tự cố định (không còn ngẫu nhiên).
+                var firstOrg = await _context.Organizations.AsNoTracking()
+                    .Where(o => !o.IsDeleted).OrderBy(o => o.Id).FirstOrDefaultAsync();
                 if (firstOrg != null) orgId = firstOrg.Id;
             }
 
-            var settingKey = $"{PREFIX_USER_SETTING}{dto.UserId}";
+            var settingKey = $"{SystemSettingKeys.UserSettingPrefix}{dto.UserId}";
+            var displayName = user.FullName ?? user.Username;
             var jsonValue = JsonSerializer.Serialize(new UserPersonalSettingDto
             {
                 UserId = dto.UserId,
-                Username = user.FullName ?? user.Username,
-                Timezone = dto.Timezone,
+                Username = displayName,
+                Timezone = SystemSettingKeys.UtcTimezone,
                 BroadcastViewMode = normalizedViewMode
             });
 
@@ -294,29 +351,18 @@ namespace MTC_System.Services
 
             await _context.SaveChangesAsync();
 
-            dto.Username = user.FullName ?? user.Username;
+            dto.Username = displayName;
             return ApiResponse<UserPersonalSettingDto>.Ok(dto, "Cập nhật cấu hình cá nhân thành công");
         }
 
         public Task<ApiResponse<List<TimezoneItemDto>>> GetAvailableTimezonesAsync()
         {
-            var popularTimezones = new List<TimezoneItemDto>
+            var timezones = new List<TimezoneItemDto>
             {
-                new() { Id = "SE Asia Standard Time", DisplayName = "(UTC+07:00) Bangkok, Hanoi, Jakarta", UtcOffset = "+07:00" },
-                new() { Id = "Asia/Ho_Chi_Minh", DisplayName = "(UTC+07:00) Vietnam (Hanoi, Ho Chi Minh)", UtcOffset = "+07:00" },
-                new() { Id = "Singapore Standard Time", DisplayName = "(UTC+08:00) Singapore, Kuala Lumpur", UtcOffset = "+08:00" },
-                new() { Id = "Tokyo Standard Time", DisplayName = "(UTC+09:00) Osaka, Sapporo, Tokyo", UtcOffset = "+09:00" },
-                new() { Id = "UTC", DisplayName = "(UTC+00:00) Coordinated Universal Time", UtcOffset = "+00:00" },
-                new() { Id = "Korea Standard Time", DisplayName = "(UTC+09:00) Seoul", UtcOffset = "+09:00" },
-                new() { Id = "China Standard Time", DisplayName = "(UTC+08:00) Beijing, Chongqing, Hong Kong", UtcOffset = "+08:00" },
-                new() { Id = "India Standard Time", DisplayName = "(UTC+05:30) Chennai, Kolkata, Mumbai, New Delhi", UtcOffset = "+05:30" },
-                new() { Id = "GMT Standard Time", DisplayName = "(UTC+00:00) Dublin, Edinburgh, Lisbon, London", UtcOffset = "+00:00" },
-                new() { Id = "W. Europe Standard Time", DisplayName = "(UTC+01:00) Amsterdam, Berlin, Bern, Rome, Paris", UtcOffset = "+01:00" },
-                new() { Id = "Eastern Standard Time", DisplayName = "(UTC-05:00) Eastern Time (US & Canada)", UtcOffset = "-05:00" },
-                new() { Id = "Pacific Standard Time", DisplayName = "(UTC-08:00) Pacific Time (US & Canada)", UtcOffset = "-08:00" }
+                new() { Id = SystemSettingKeys.UtcTimezone, DisplayName = "(UTC+00:00) Coordinated Universal Time", UtcOffset = "+00:00" }
             };
 
-            return Task.FromResult(ApiResponse<List<TimezoneItemDto>>.Ok(popularTimezones));
+            return Task.FromResult(ApiResponse<List<TimezoneItemDto>>.Ok(timezones));
         }
     }
 }

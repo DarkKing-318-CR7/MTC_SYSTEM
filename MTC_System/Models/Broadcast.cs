@@ -9,6 +9,8 @@ namespace MTC_System.Models
     /// </summary>
     public class Broadcast : FacilityScopedEntity
     {
+        internal static readonly string[] ApprovedStatuses = ["Chưa phát", "Sắp tới lịch", "Đang phát", "Chờ phát", "Tạm ngưng", "Đã duyệt"];
+
         public string BroadcastCode { get; set; } = string.Empty;
         public string BroadcastName { get; set; } = string.Empty;
         public string? Description { get; set; }
@@ -34,6 +36,8 @@ namespace MTC_System.Models
         /// <summary>Khóa ngoại tùy chọn - điền MediaId hoặc PlaylistId, không điền cả 2</summary>
         public Guid? MediaId { get; set; }
         public Guid? PlaylistId { get; set; }
+        public Guid? TemplateId { get; set; }
+        public bool AllowScheduleOverwrite { get; set; }
 
         public DateTimeOffset? ApprovedAt { get; set; }
         public Guid? ApprovedBy { get; set; }

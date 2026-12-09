@@ -1,29 +1,18 @@
 using Microsoft.EntityFrameworkCore;
+using MTC_System.Common;
 using MTC_System.Data;
 using MTC_System.Models;
 using MTC_System.Services;
 
 namespace MTC_System.Realtime;
 
-/// <summary>
-/// Tác vụ nền chạy định kỳ mỗi 1 phút:
-/// - Quét và tự động suy ra trạng thái theo thời gian của bản tin:
-///   + "Sắp tới lịch": khi còn <= 15 phút nữa đến giờ phát
-///   + "Đang phát": khi trong khung giờ phát (gửi lệnh realtime dispatch tới thiết bị)
-///   + "Chờ phát": đã phát xong ca hiện tại, chờ lịch tiếp theo (> 15 phút)
-///   + "Đã kết thúc": hết toàn bộ lịch phát
-/// - Chỉ quét các bản tin đã phê duyệt ("Chưa phát", "Đã duyệt", "Sắp tới lịch", "Đang phát", "Chờ phát").
-///   Không can thiệp vào "Chờ duyệt", "Từ chối duyệt", "Đã hủy", "Tạm ngưng".
-/// </summary>
 public sealed class BroadcastSchedulerHostedService : BackgroundService
 {
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ILogger<BroadcastSchedulerHostedService> _logger;
-    private readonly TimeSpan _checkInterval = TimeSpan.FromMinutes(1);
+    private readonly SemaphoreSlim _checkGate = new(1);
 
-    public BroadcastSchedulerHostedService(
-        IServiceScopeFactory scopeFactory,
-        ILogger<BroadcastSchedulerHostedService> logger)
+    public BroadcastSchedulerHostedService(IServiceScopeFactory scopeFactory, ILogger<BroadcastSchedulerHostedService> logger)
     {
         _scopeFactory = scopeFactory;
         _logger = logger;
@@ -31,395 +20,287 @@ public sealed class BroadcastSchedulerHostedService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        _logger.LogInformation("BroadcastSchedulerHostedService started with interval: {Interval}.", _checkInterval);
-
-        // Chạy quét ngay 1 lần khi ứng dụng khởi động
-        try
-        {
-            await CheckAndDispatchActiveBroadcastsAsync(stoppingToken);
-        }
-        catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
-        {
-            _logger.LogError(ex, "Error occurred during initial broadcast scheduling check.");
-        }
-
-        using var timer = new PeriodicTimer(_checkInterval);
-        while (!stoppingToken.IsCancellationRequested && await timer.WaitForNextTickAsync(stoppingToken))
+        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(1));
+        do
         {
             try
             {
                 await CheckAndDispatchActiveBroadcastsAsync(stoppingToken);
             }
-            catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+            catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
             {
-                _logger.LogError(ex, "Error occurred during broadcast scheduling periodic check.");
+                _logger.LogError(exception, "Không thể đồng bộ lịch phát bản tin.");
             }
         }
+        while (await timer.WaitForNextTickAsync(stoppingToken));
     }
 
     public async Task<int> CheckAndDispatchActiveBroadcastsAsync(CancellationToken cancellationToken = default)
     {
-        using var scope = _scopeFactory.CreateScope();
-        var context = scope.ServiceProvider.GetRequiredService<MyDbContext>();
-        var dispatcher = scope.ServiceProvider.GetRequiredService<IBroadcastRealtimeDispatcher>();
-
-        // 1. Lấy cài đặt múi giờ của các tổ chức (mặc định "SE Asia Standard Time" - UTC+7)
-        var orgTimezones = await context.SystemSettings
-            .AsNoTracking()
-            .Where(s => !s.IsDeleted && s.SettingKey == "TIMEZONE")
-            .ToDictionaryAsync(s => s.OrganizationId, s => s.SettingValue, cancellationToken);
-
-        // 2. Chỉ truy vấn các bản tin đang ở trạng thái hợp lệ để quét lập lịch
-        var eligibleStatuses = new[] { "Chưa phát", "Đã duyệt", "Sắp tới lịch", "Đang phát", "Chờ phát" };
-
-        var candidateBroadcasts = await context.Broadcasts
-            .AsNoTracking()
-            .Include(b => b.Schedules)
-                .ThenInclude(s => s.TimeSlots)
-            .Where(b => !b.IsDeleted && eligibleStatuses.Contains(b.Status))
-            .ToListAsync(cancellationToken);
-
-        int dispatchCount = 0;
-        var activeScheduleIds = new HashSet<Guid>();
-        var statusTransitions = new Dictionary<Guid, string>();
-
-        foreach (var broadcast in candidateBroadcasts)
+        await _checkGate.WaitAsync(cancellationToken);
+        try
         {
-            var tzString = orgTimezones.TryGetValue(broadcast.OrganizationId, out var tz) ? tz : "SE Asia Standard Time";
-            var orgTimeZone = ResolveTimeZone(tzString);
+            using var scope = _scopeFactory.CreateScope();
+            var context = scope.ServiceProvider.GetRequiredService<MyDbContext>();
+            var dispatcher = scope.ServiceProvider.GetRequiredService<IBroadcastRealtimeDispatcher>();
+            return await SynchronizeAsync(context, dispatcher, cancellationToken);
+        }
+        finally
+        {
+            _checkGate.Release();
+        }
+    }
 
-            // Giờ hiện tại theo múi giờ kinh doanh của cơ sở (UTC+7)
-            var localNow = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, orgTimeZone);
-            var currentDate = localNow.Date;
-            var currentTime = localNow.TimeOfDay;
+    private static async Task<int> SynchronizeAsync(
+        MyDbContext context, IBroadcastRealtimeDispatcher dispatcher, CancellationToken cancellationToken)
+    {
+        var facilities = await context.Facilities.AsNoTracking().Where(facility => !facility.IsDeleted && facility.IsActive)
+            .ToDictionaryAsync(facility => facility.Id, cancellationToken);
+        var devices = await context.Devices.AsNoTracking()
+            .Where(device => !device.IsDeleted && device.ActiveStatus && device.IsActivated)
+            .Select(device => new { device.Id, device.FacilityId, device.OrganizationId }).ToListAsync(cancellationToken);
+        var devicesById = devices.ToDictionary(device => device.Id);
+        var devicesByFacility = devices.ToLookup(device => device.FacilityId);
+        var broadcasts = await context.Broadcasts.AsNoTracking()
+            .Include(broadcast => broadcast.Schedules.Where(schedule => !schedule.IsDeleted))
+                .ThenInclude(schedule => schedule.TimeSlots.Where(slot => !slot.IsDeleted))
+            .Include(broadcast => broadcast.Schedules.Where(schedule => !schedule.IsDeleted))
+                .ThenInclude(schedule => schedule.BroadcastDevices.Where(device => !device.IsDeleted))
+            .Where(broadcast => !broadcast.IsDeleted && Broadcast.ApprovedStatuses.Contains(broadcast.Status))
+            .AsSplitQuery().ToListAsync(cancellationToken);
 
-            var nonDeletedSchedules = broadcast.Schedules.Where(s => !s.IsDeleted).ToList();
-            if (nonDeletedSchedules.Count == 0)
-            {
+        var now = DateTimeOffset.UtcNow;
+        var candidates = new List<DeviceWindow>();
+        var pausedKeys = new HashSet<(Guid, Guid)>();
+        foreach (var broadcast in broadcasts)
+        {
+            if (!facilities.TryGetValue(broadcast.FacilityId, out var facility) ||
+                facility.OrganizationId != broadcast.OrganizationId ||
+                !HasActiveLineage(facility, facilities))
                 continue;
-            }
 
-            bool isCurrentlyPlaying = false;
-
-            // Kiểm tra các ca phát đang diễn ra ngay thời điểm hiện tại
-            foreach (var schedule in nonDeletedSchedules)
+            var windows = GetCurrentWindows(broadcast, now).ToArray();
+            if (broadcast.Status != "Tạm ngưng" && broadcast.Schedules.Count > 0)
             {
-                var localStartDate = TimeZoneInfo.ConvertTime(schedule.StartDate, orgTimeZone);
-                var localEndDate = TimeZoneInfo.ConvertTime(schedule.EndDate, orgTimeZone);
-
-                bool isTodayInRange = currentDate >= localStartDate.Date && currentDate <= localEndDate.Date;
-                bool isTodayMatch = isTodayInRange && BroadcastService.IsDateMatchingRepeatRule(schedule.RepeatType, schedule.RepeatDays, localNow);
-
-                var yesterday = currentDate.AddDays(-1);
-                var yesterdayOffset = new DateTimeOffset(yesterday, orgTimeZone.GetUtcOffset(yesterday));
-                bool isYesterdayInRange = yesterday >= localStartDate.Date && yesterday <= localEndDate.Date;
-                bool isYesterdayMatch = isYesterdayInRange && BroadcastService.IsDateMatchingRepeatRule(schedule.RepeatType, schedule.RepeatDays, yesterdayOffset);
-
-                var slots = schedule.TimeSlots.Where(t => !t.IsDeleted).ToList();
-
-                if (slots.Count > 0)
+                string next = windows.Length > 0 ? "Đang phát" : GetWaitingStatus(broadcast, now);
+                if (next != broadcast.Status)
                 {
-                    foreach (var slot in slots)
-                    {
-                        if (IsSlotActiveNow(slot, currentTime, isTodayMatch, isYesterdayMatch))
-                        {
-                            isCurrentlyPlaying = true;
-                            activeScheduleIds.Add(schedule.Id);
-
-                            var dispatched = await dispatcher.DispatchBroadcastToDevicesAsync(
-                                broadcast.Id,
-                                schedule.Id,
-                                slot.Id,
-                                localNow,
-                                cancellationToken);
-
-                            if (dispatched > 0)
-                            {
-                                dispatchCount++;
-                            }
-                        }
-                    }
-                }
-                else
-                {
-                    // Lịch phát không có time slot riêng lẻ -> phát trong suốt ngày
-                    if (isTodayMatch && localNow >= localStartDate && localNow <= localEndDate)
-                    {
-                        isCurrentlyPlaying = true;
-                        activeScheduleIds.Add(schedule.Id);
-
-                        var dispatched = await dispatcher.DispatchBroadcastToDevicesAsync(
-                            broadcast.Id,
-                            schedule.Id,
-                            null,
-                            localNow,
-                            cancellationToken);
-
-                        if (dispatched > 0)
-                        {
-                            dispatchCount++;
-                        }
-                    }
+                    // Preserve a concurrent pause or cancellation.
+                    int changed = await context.Broadcasts.Where(item => item.Id == broadcast.Id &&
+                            !item.IsDeleted && item.Status == broadcast.Status && item.UpdatedAt == broadcast.UpdatedAt)
+                        .ExecuteUpdateAsync(update => update.SetProperty(item => item.Status, next)
+                            .SetProperty(item => item.UpdatedAt, now), cancellationToken);
+                    if (changed == 0)
+                        continue;
                 }
             }
-
-            // Suy ra trạng thái mục tiêu dựa trên thời gian
-            string targetStatus;
-
-            if (isCurrentlyPlaying)
+            else if (broadcast.Status == "Đang phát" && broadcast.Schedules.Count == 0)
             {
-                targetStatus = "Đang phát";
+                await context.Broadcasts.Where(item => item.Id == broadcast.Id && item.Status == "Đang phát")
+                    .ExecuteUpdateAsync(update => update.SetProperty(item => item.Status, "Đã kết thúc")
+                        .SetProperty(item => item.UpdatedAt, now), cancellationToken);
+            }
+
+            foreach (var window in windows)
+            {
+                var assignments = window.Schedule.BroadcastDevices;
+                var deviceIds = assignments is { Count: > 0 }
+                    ? assignments.Select(device => device.DeviceId)
+                    : devicesByFacility[broadcast.FacilityId].Select(device => device.Id);
+                foreach (var deviceId in deviceIds.Distinct())
+                {
+                    if (!devicesById.TryGetValue(deviceId, out var device) ||
+                        device.OrganizationId != broadcast.OrganizationId ||
+                        !IsWithinFacility(device.FacilityId, broadcast.FacilityId, facilities))
+                        continue;
+                    if (broadcast.Status == "Tạm ngưng")
+                        pausedKeys.Add((broadcast.Id, deviceId));
+                    else
+                        candidates.Add(new DeviceWindow(window, deviceId));
+                }
+            }
+        }
+
+        var selected = new List<DeviceWindow>();
+        var preemptions = new Dictionary<(Guid ScheduleId, Guid DeviceId), DeviceWindow>();
+        var notifications = new HashSet<(Guid LosingId, Guid WinnerId)>();
+        foreach (var group in candidates.GroupBy(candidate => candidate.DeviceId))
+        {
+            var ordered = group.OrderBy(item => item.Window.Broadcast.ApprovedAt ?? item.Window.Broadcast.CreatedAt)
+                .ThenBy(item => item.Window.Window.Start).ThenBy(item => item.Window.Broadcast.Id).ToArray();
+            var winner = ordered[0];
+            foreach (var candidate in ordered.Skip(1))
+                if (CanOverride(candidate, winner, facilities))
+                    winner = candidate;
+            selected.Add(winner);
+            foreach (var lost in ordered.Where(item => CanOverride(winner, item, facilities)))
+            {
+                if (lost.Window.Schedule.Id != winner.Window.Schedule.Id)
+                    preemptions[(lost.Window.Schedule.Id, lost.DeviceId)] = winner;
+            }
+        }
+
+        var knownPreemptions = await ReadPreemptionsAsync(context, preemptions.Keys, cancellationToken);
+        var broadcastById = broadcasts.ToDictionary(broadcast => broadcast.Id);
+        foreach (var assignment in knownPreemptions)
+        {
+            var key = (assignment.BroadcastScheduleId, assignment.DeviceId);
+            if (preemptions.TryGetValue(key, out var winner))
+            {
+                if (assignment.IsPreempted && assignment.PreemptedByBroadcastId == winner.Window.Broadcast.Id)
+                    continue;
+
+                var losingBroadcast = candidates.First(item => item.Window.Schedule.Id == key.BroadcastScheduleId).Window.Broadcast;
+                notifications.Add((losingBroadcast.Id, winner.Window.Broadcast.Id));
+                assignment.IsPreempted = true;
+                assignment.PreemptedByBroadcastId = winner.Window.Broadcast.Id;
+                assignment.DeviceStatus = "Tạm ngưng";
             }
             else
             {
-                var earliestNext = FindEarliestNextOccurrence(nonDeletedSchedules, localNow, orgTimeZone);
-
-                if (earliestNext == null)
-                {
-                    // Hết toàn bộ lịch phát
-                    targetStatus = "Đã kết thúc";
-                }
-                else
-                {
-                    var timeUntilNext = earliestNext.Value - localNow;
-                    if (timeUntilNext <= TimeSpan.FromMinutes(15))
-                    {
-                        // Còn <= 15 phút nữa đến giờ phát -> Sắp tới lịch
-                        targetStatus = "Sắp tới lịch";
-                    }
-                    else
-                    {
-                        // Còn > 15 phút:
-                        // Nếu đã từng phát ca trước đó -> Chờ phát (đã phát xong ca hiện tại, chờ lịch tiếp theo)
-                        // Nếu chưa từng phát ca nào -> Giữ "Chưa phát"
-                        bool hadPast = HasPastOccurrence(broadcast, nonDeletedSchedules, localNow, orgTimeZone);
-                        targetStatus = hadPast ? "Chờ phát" : "Chưa phát";
-                    }
-                }
+                assignment.IsPreempted = false;
+                assignment.PreemptedByBroadcastId = null;
+                assignment.DeviceStatus = "Chờ phát";
             }
-
-            if (broadcast.Status != targetStatus)
-            {
-                statusTransitions[broadcast.Id] = targetStatus;
-            }
+            assignment.UpdatedAt = now;
         }
 
-        // Cập nhật trạng thái bản tin trong cơ sở dữ liệu
-        if (statusTransitions.Count > 0)
+        foreach (var (losingId, winningId) in notifications)
         {
-            var idsToUpdate = statusTransitions.Keys.ToList();
-            var broadcastsToUpdate = await context.Broadcasts
-                .Where(b => idsToUpdate.Contains(b.Id))
-                .ToListAsync(cancellationToken);
+            var loser = broadcastById[losingId];
+            var winner = broadcastById[winningId];
+            if (loser.CreatedBy is Guid recipient)
+                BroadcastNotifications.Add(context, loser, recipient, "NTF-09", "Bản tin bị ghi đè phát sóng",
+                    $"Bản tin {loser.BroadcastName} bị ghi đè bởi bản tin {winner.BroadcastName} của cơ sở {facilities[winner.FacilityId].FacilityName}.");
+        }
 
-            foreach (var b in broadcastsToUpdate)
-            {
-                if (statusTransitions.TryGetValue(b.Id, out var newStatus) && b.Status != newStatus)
-                {
-                    _logger.LogInformation(
-                        "Broadcast {BroadcastCode} ({BroadcastId}) status changed: {OldStatus} -> {NewStatus}",
-                        b.BroadcastCode, b.Id, b.Status, newStatus);
-
-                    b.Status = newStatus;
-                    b.UpdatedAt = DateTimeOffset.UtcNow;
-                }
-            }
-
+        if (context.ChangeTracker.HasChanges())
             await context.SaveChangesAsync(cancellationToken);
+
+        var selectedKeys = selected.Select(item => item.Key).ToHashSet();
+        var plannedKeys = candidates.Select(item => item.Key).ToHashSet();
+        await dispatcher.StopInactiveOccurrencesAsync(selectedKeys, plannedKeys, pausedKeys, cancellationToken);
+
+        int sent = 0;
+        foreach (var group in selected.GroupBy(item => item.Window))
+        {
+            var window = group.Key;
+            sent += await dispatcher.DispatchBroadcastToDevicesAsync(window.Broadcast.Id, window.Schedule.Id,
+                window.Window.SlotId, window.Window.Start, group.Select(item => item.DeviceId).ToArray(), cancellationToken);
         }
 
-        // Dừng phát các thiết bị đang phát bản tin không còn nằm trong lịch active
-        await dispatcher.StopBroadcastsOutsideActiveSchedulesAsync(activeScheduleIds, cancellationToken);
-
-        return dispatchCount;
+        return sent;
     }
 
-    private static bool IsSlotActiveNow(
-        BroadcastTimeSlot slot,
-        TimeSpan currentTime,
-        bool isTodayMatch,
-        bool isYesterdayMatch)
+    private static async Task<List<BroadcastDevice>> ReadPreemptionsAsync(MyDbContext context,
+        IEnumerable<(Guid ScheduleId, Guid DeviceId)> current, CancellationToken cancellationToken)
     {
-        if (slot.StartTime <= slot.EndTime)
+        var scheduleIds = current.Select(key => key.ScheduleId).Distinct().ToArray();
+        var candidates = await context.BroadcastDevices.Where(assignment =>
+            !assignment.IsDeleted && (assignment.IsPreempted || scheduleIds.Contains(assignment.BroadcastScheduleId)))
+            .ToListAsync(cancellationToken);
+        var pairs = current.ToHashSet();
+        return candidates.Where(assignment => assignment.IsPreempted ||
+            pairs.Contains((assignment.BroadcastScheduleId, assignment.DeviceId))).ToList();
+    }
+
+    private static bool CanOverride(DeviceWindow other, DeviceWindow candidate, IReadOnlyDictionary<Guid, Facility> facilities)
+    {
+        var next = other.Window.Broadcast;
+        var current = candidate.Window.Broadcast;
+        if (next.Id == current.Id)
+            return false;
+        if ((next.ApprovedAt ?? next.CreatedAt) <= (current.ApprovedAt ?? current.CreatedAt))
+            return false;
+
+        // Áp dụng cùng giới hạn với lúc duyệt, kể cả khi cả hai lịch đã được duyệt.
+        if (next.FacilityId != current.FacilityId &&
+            IsWithinFacility(next.FacilityId, current.FacilityId, facilities))
+            return false;
+
+        return BroadcastService.IsPriority(next) ||
+            (next.AllowScheduleOverwrite && next.FacilityId != current.FacilityId &&
+             IsWithinFacility(current.FacilityId, next.FacilityId, facilities));
+    }
+
+    private static bool HasActiveLineage(Facility facility, IReadOnlyDictionary<Guid, Facility> facilities) =>
+        IsWithinFacility(facility.Id, null, facilities);
+
+    private static bool IsWithinFacility(Guid facilityId, Guid? ancestorId, IReadOnlyDictionary<Guid, Facility> facilities)
+    {
+        var visited = new HashSet<Guid>();
+        for (Guid? id = facilityId; id.HasValue;)
         {
-            // Khung giờ thông thường trong ngày
-            return isTodayMatch && currentTime >= slot.StartTime && currentTime <= slot.EndTime;
+            if (!visited.Add(id.Value) || !facilities.TryGetValue(id.Value, out var branch))
+                return false;
+            if (id == ancestorId)
+                return true;
+            id = branch.ParentId;
         }
-        else
+        return !ancestorId.HasValue;
+    }
+
+    private static BroadcastTiming.Slot[] Slots(BroadcastSchedule schedule) =>
+        schedule.TimeSlots.Select(slot => new BroadcastTiming.Slot(slot.Id, slot.StartTime, slot.EndTime)).ToArray();
+
+    private static IEnumerable<BroadcastTiming.Window> GetWindows(
+        BroadcastSchedule schedule, TimeZoneInfo zone, DateTime fromDay, DateTime throughDay) =>
+        BroadcastTiming.GetWindows(schedule.StartDate, schedule.EndDate, schedule.RepeatType, schedule.RepeatDays,
+            Slots(schedule), zone, fromDay, throughDay, BroadcastTiming.ResolveCalendarTimeZone(schedule.TimeZoneId));
+
+    private static IEnumerable<ScheduledWindow> GetCurrentWindows(Broadcast broadcast, DateTimeOffset now)
+    {
+        foreach (var schedule in broadcast.Schedules)
         {
-            // Khung giờ qua đêm (ví dụ: 23:00 - 01:00 hôm sau)
-            return (isTodayMatch && currentTime >= slot.StartTime) ||
-                   (isYesterdayMatch && currentTime <= slot.EndTime);
+            // Giữ ngày địa phương của lịch cũ trong khóa lượt phát đã lưu.
+            var zone = BroadcastTiming.ResolveScheduleTimeZone(schedule.LegacyTimeZoneId);
+            var day = TimeZoneInfo.ConvertTime(now, zone).Date;
+            foreach (var window in GetWindows(schedule, zone, day.AddDays(-1), day))
+            {
+                if (window.Start <= now && now < window.End)
+                    yield return new ScheduledWindow(broadcast, schedule, window);
+            }
         }
     }
 
-    private static DateTimeOffset? FindEarliestNextOccurrence(
-        List<BroadcastSchedule> schedules,
-        DateTimeOffset localNow,
-        TimeZoneInfo orgTimeZone)
+    private static string GetWaitingStatus(Broadcast broadcast, DateTimeOffset now)
     {
-        DateTimeOffset? earliest = null;
-        var currentDate = localNow.Date;
-        var currentTime = localNow.TimeOfDay;
-
-        foreach (var schedule in schedules)
+        DateTimeOffset? next = null;
+        bool hadPastWindow = broadcast.Status is "Đang phát" or "Chờ phát";
+        foreach (var schedule in broadcast.Schedules)
         {
-            var localStartDate = TimeZoneInfo.ConvertTime(schedule.StartDate, orgTimeZone);
-            var localEndDate = TimeZoneInfo.ConvertTime(schedule.EndDate, orgTimeZone);
-
-            if (localNow > localEndDate)
-                continue; // Lịch này đã hết hạn trong quá khứ
-
-            var slots = schedule.TimeSlots.Where(t => !t.IsDeleted).ToList();
-
-            // 1. Kiểm tra các slot còn lại trong ngày hôm nay
-            if (currentDate >= localStartDate.Date && currentDate <= localEndDate.Date &&
-                BroadcastService.IsDateMatchingRepeatRule(schedule.RepeatType, schedule.RepeatDays, localNow))
+            var zone = BroadcastTiming.ResolveScheduleTimeZone(schedule.LegacyTimeZoneId);
+            var localDate = TimeZoneInfo.ConvertTime(now, zone).Date;
+            var firstDay = TimeZoneInfo.ConvertTime(schedule.StartDate, zone).Date;
+            var lastDay = TimeZoneInfo.ConvertTime(schedule.EndDate, zone).Date;
+            var day = firstDay > localDate ? firstDay : localDate;
+            // All supported repeat patterns repeat within a month.
+            var searchEnd = day.AddDays(62);
+            foreach (var window in GetWindows(schedule, zone, day, searchEnd < lastDay ? searchEnd : lastDay))
             {
-                if (slots.Count == 0)
-                {
-                    if (localStartDate > localNow)
-                    {
-                        if (earliest == null || localStartDate < earliest)
-                            earliest = localStartDate;
-                    }
-                }
-                else
-                {
-                    foreach (var slot in slots)
-                    {
-                        if (slot.StartTime > currentTime)
-                        {
-                            var slotStart = new DateTimeOffset(currentDate.Add(slot.StartTime), orgTimeZone.GetUtcOffset(currentDate.Add(slot.StartTime)));
-                            if (earliest == null || slotStart < earliest)
-                                earliest = slotStart;
-                        }
-                    }
-                }
+                if (window.Start > now && (!next.HasValue || window.Start < next.Value))
+                    next = window.Start;
             }
 
-            // 2. Tìm ca phát sớm nhất ở các ngày tiếp theo trong tương lai
-            var searchStartDay = currentDate.AddDays(1);
-            if (searchStartDay < localStartDate.Date)
-                searchStartDay = localStartDate.Date;
-
-            var maxSearchDay = localEndDate.Date;
-            var capDay = currentDate.AddDays(366);
-            if (maxSearchDay > capDay)
-                maxSearchDay = capDay;
-
-            for (var d = searchStartDay; d <= maxSearchDay; d = d.AddDays(1))
+            if (!hadPastWindow && firstDay <= localDate)
             {
-                var dayOffset = new DateTimeOffset(d, orgTimeZone.GetUtcOffset(d));
-                if (!BroadcastService.IsDateMatchingRepeatRule(schedule.RepeatType, schedule.RepeatDays, dayOffset))
-                    continue;
-
-                if (slots.Count == 0)
-                {
-                    var dayStart = d < localStartDate.Date ? localStartDate : dayOffset;
-                    if (earliest == null || dayStart < earliest)
-                        earliest = dayStart;
-                    break;
-                }
-                else
-                {
-                    var minSlot = slots.OrderBy(s => s.StartTime).First();
-                    var slotStart = new DateTimeOffset(d.Add(minSlot.StartTime), orgTimeZone.GetUtcOffset(d.Add(minSlot.StartTime)));
-                    if (earliest == null || slotStart < earliest)
-                        earliest = slotStart;
-                    break;
-                }
+                var back = localDate.AddDays(-62);
+                hadPastWindow = GetWindows(schedule, zone, firstDay > back ? firstDay : back, localDate)
+                    .Any(window => window.End <= now);
             }
         }
 
-        return earliest;
+        if (!next.HasValue)
+            return "Đã kết thúc";
+        if (next.Value - now <= TimeSpan.FromMinutes(15))
+            return "Sắp tới lịch";
+        return hadPastWindow ? "Chờ phát" : "Chưa phát";
     }
 
-    private static bool HasPastOccurrence(
-        Broadcast broadcast,
-        List<BroadcastSchedule> schedules,
-        DateTimeOffset localNow,
-        TimeZoneInfo orgTimeZone)
+    private sealed record ScheduledWindow(Broadcast Broadcast, BroadcastSchedule Schedule, BroadcastTiming.Window Window);
+    private sealed record DeviceWindow(ScheduledWindow Window, Guid DeviceId)
     {
-        if (broadcast.Status == "Đang phát" || broadcast.Status == "Chờ phát")
-            return true;
-
-        var currentDate = localNow.Date;
-        var currentTime = localNow.TimeOfDay;
-
-        foreach (var schedule in schedules)
-        {
-            var localStartDate = TimeZoneInfo.ConvertTime(schedule.StartDate, orgTimeZone);
-            if (localStartDate >= localNow)
-                continue;
-
-            var localEndDate = TimeZoneInfo.ConvertTime(schedule.EndDate, orgTimeZone);
-            var slots = schedule.TimeSlots.Where(t => !t.IsDeleted).ToList();
-
-            // Kiểm tra các ngày trước ngày hiện tại
-            var checkDate = localStartDate.Date;
-            var pastDaysLimit = currentDate.AddDays(-1);
-            if (pastDaysLimit > localEndDate.Date)
-                pastDaysLimit = localEndDate.Date;
-
-            for (var d = checkDate; d <= pastDaysLimit; d = d.AddDays(1))
-            {
-                var dayOffset = new DateTimeOffset(d, orgTimeZone.GetUtcOffset(d));
-                if (BroadcastService.IsDateMatchingRepeatRule(schedule.RepeatType, schedule.RepeatDays, dayOffset))
-                {
-                    return true;
-                }
-            }
-
-            // Kiểm tra ngày hôm nay: có slot nào đã kết thúc trước currentTime
-            if (currentDate >= localStartDate.Date && currentDate <= localEndDate.Date &&
-                BroadcastService.IsDateMatchingRepeatRule(schedule.RepeatType, schedule.RepeatDays, localNow))
-            {
-                if (slots.Count == 0)
-                {
-                    if (localStartDate < localNow)
-                        return true;
-                }
-                else
-                {
-                    foreach (var slot in slots)
-                    {
-                        if (slot.StartTime <= slot.EndTime && slot.EndTime < currentTime)
-                            return true;
-                        if (slot.StartTime > slot.EndTime && slot.EndTime < currentTime)
-                            return true;
-                    }
-                }
-            }
-        }
-
-        return false;
-    }
-
-    private static TimeZoneInfo ResolveTimeZone(string? tzString)
-    {
-        if (string.IsNullOrWhiteSpace(tzString))
-            tzString = "SE Asia Standard Time";
-
-        try
-        {
-            return TimeZoneInfo.FindSystemTimeZoneById(tzString);
-        }
-        catch (TimeZoneNotFoundException)
-        {
-            try
-            {
-                if (tzString.Equals("SE Asia Standard Time", StringComparison.OrdinalIgnoreCase) ||
-                    tzString.Contains("07:00") || tzString.Contains("Bangkok") || tzString.Contains("Hanoi") || tzString.Contains("Vietnam"))
-                {
-                    return TimeZoneInfo.FindSystemTimeZoneById("Asia/Ho_Chi_Minh");
-                }
-                return TimeZoneInfo.CreateCustomTimeZone("UTC+07:00", TimeSpan.FromHours(7), "SE Asia Standard Time", "SE Asia Standard Time");
-            }
-            catch
-            {
-                return TimeZoneInfo.CreateCustomTimeZone("UTC+07:00", TimeSpan.FromHours(7), "SE Asia Standard Time", "SE Asia Standard Time");
-            }
-        }
+        public string Key => BroadcastRealtimeDispatcher.OccurrenceKey(Window.Broadcast.Id, Window.Schedule.Id,
+            Window.Window.SlotId, Window.Window.Start, DeviceId);
     }
 }

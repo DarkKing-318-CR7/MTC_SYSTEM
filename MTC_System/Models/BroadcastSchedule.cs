@@ -15,6 +15,12 @@ namespace MTC_System.Models
         public DateTimeOffset StartDate { get; set; }
         public DateTimeOffset EndDate { get; set; }
 
+        /// <summary>Múi giờ của khung phát trước khi hệ thống dùng UTC. Lịch mới để trống.</summary>
+        public string? LegacyTimeZoneId { get; set; }
+
+        /// <summary>Múi giờ dùng để áp dụng ngày địa phương cho lịch có khung giờ UTC.</summary>
+        public string? TimeZoneId { get; set; }
+
         /// <summary>Chu kỳ lặp: "Không lặp" | "Hàng ngày" | "Theo tuần" | "Theo tháng"</summary>
         public string RepeatType { get; set; } = "Không lặp";
 

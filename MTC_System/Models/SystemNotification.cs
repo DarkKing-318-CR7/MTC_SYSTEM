@@ -24,6 +24,8 @@ namespace MTC_System.Models
         /// <summary>Người nhận cụ thể nếu là thông báo cá nhân</summary>
         public Guid? TargetUserId { get; set; }
 
+        public Guid? BroadcastId { get; set; }
+
         public bool IsSent { get; set; } = false;
 
         /// <summary>Thời điểm hẹn gửi (null = gửi ngay)</summary>

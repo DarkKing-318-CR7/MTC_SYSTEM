@@ -100,6 +100,9 @@ namespace MTC_System.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
+                    b.Property<bool>("AllowScheduleOverwrite")
+                        .HasColumnType("boolean");
+
                     b.Property<DateTimeOffset?>("ApprovedAt")
                         .HasColumnType("timestamp with time zone");
 
@@ -161,13 +164,18 @@ namespace MTC_System.Migrations
                         .HasColumnType("character varying(1000)");
 
                     b.Property<string>("Status")
+                        .IsConcurrencyToken()
                         .IsRequired()
                         .ValueGeneratedOnAdd()
                         .HasMaxLength(50)
                         .HasColumnType("character varying(50)")
                         .HasDefaultValue("Chờ duyệt");
 
+                    b.Property<Guid?>("TemplateId")
+                        .HasColumnType("uuid");
+
                     b.Property<DateTimeOffset?>("UpdatedAt")
+                        .IsConcurrencyToken()
                         .HasColumnType("timestamp with time zone");
 
                     b.Property<Guid?>("UpdatedBy")
@@ -185,6 +193,8 @@ namespace MTC_System.Migrations
                     b.HasIndex("OrganizationId");
 
                     b.HasIndex("PlaylistId");
+
+                    b.HasIndex("TemplateId");
 
                     b.ToTable("Broadcasts");
                 });
@@ -263,6 +273,9 @@ namespace MTC_System.Migrations
                     b.Property<bool>("IsLocked")
                         .HasColumnType("boolean");
 
+                    b.Property<string>("LegacyTimeZoneId")
+                        .HasColumnType("text");
+
                     b.Property<string>("RepeatDays")
                         .HasMaxLength(100)
                         .HasColumnType("character varying(100)");
@@ -276,6 +289,9 @@ namespace MTC_System.Migrations
 
                     b.Property<DateTimeOffset>("StartDate")
                         .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("TimeZoneId")
+                        .HasColumnType("text");
 
                     b.Property<DateTimeOffset?>("UpdatedAt")
                         .HasColumnType("timestamp with time zone");
@@ -2184,6 +2200,9 @@ namespace MTC_System.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
+                    b.Property<Guid?>("BroadcastId")
+                        .HasColumnType("uuid");
+
                     b.Property<string>("Content")
                         .IsRequired()
                         .HasColumnType("text");
@@ -2235,6 +2254,8 @@ namespace MTC_System.Migrations
                         .HasColumnType("uuid");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("BroadcastId");
 
                     b.HasIndex("FacilityId");
 
@@ -2413,6 +2434,9 @@ namespace MTC_System.Migrations
                     b.Property<bool>("IsDeleted")
                         .HasColumnType("boolean");
 
+                    b.Property<Guid?>("MediaId")
+                        .HasColumnType("uuid");
+
                     b.Property<Guid>("TemplateId")
                         .HasColumnType("uuid");
 
@@ -2441,6 +2465,8 @@ namespace MTC_System.Migrations
                         .HasColumnType("character varying(100)");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("MediaId");
 
                     b.HasIndex("TemplateId");
 
@@ -2729,6 +2755,11 @@ namespace MTC_System.Migrations
                     b.HasOne("MTC_System.Models.Playlist", null)
                         .WithMany()
                         .HasForeignKey("PlaylistId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("MTC_System.Models.Template", null)
+                        .WithMany()
+                        .HasForeignKey("TemplateId")
                         .OnDelete(DeleteBehavior.Restrict);
                 });
 
@@ -3047,6 +3078,11 @@ namespace MTC_System.Migrations
 
             modelBuilder.Entity("MTC_System.Models.SystemNotification", b =>
                 {
+                    b.HasOne("MTC_System.Models.Broadcast", null)
+                        .WithMany()
+                        .HasForeignKey("BroadcastId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.HasOne("MTC_System.Models.Facility", null)
                         .WithMany()
                         .HasForeignKey("FacilityId")
@@ -3104,6 +3140,11 @@ namespace MTC_System.Migrations
 
             modelBuilder.Entity("MTC_System.Models.TemplateZone", b =>
                 {
+                    b.HasOne("MTC_System.Models.Media", null)
+                        .WithMany()
+                        .HasForeignKey("MediaId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.HasOne("MTC_System.Models.Template", null)
                         .WithMany("Zones")
                         .HasForeignKey("TemplateId")

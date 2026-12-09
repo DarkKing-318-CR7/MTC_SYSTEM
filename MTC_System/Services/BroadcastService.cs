@@ -1,46 +1,46 @@
 using System;
 using System.Collections.Generic;
+using System.Data;
 using System.Linq;
+using System.Text;
+using System.Text.Json;
 using System.Threading.Tasks;
-using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using MTC_System.Common;
 using MTC_System.Data;
 using MTC_System.DTOs;
-using MTC_System.Hubs;
 using MTC_System.Models;
 using MTC_System.Realtime;
+using Npgsql;
 
 namespace MTC_System.Services
 {
     public class BroadcastService : IBroadcastService
     {
-        private const string KEY_BROADCAST_MODE = "BROADCAST_MODE";
-        public const string PLAY_MODE_IMMEDIATE = "Phát ngay sau khi phê duyệt";
-        public const string PLAY_MODE_SCHEDULED = "Phát theo lịch";
-        private const string TAG_PLAY_MODE_IMMEDIATE = "[Phát ngay sau khi phê duyệt]";
+        private const int MaxPageSize = 100;
+        private const int MaxReasonLength = 510;
+
+        /// <summary>
+        /// false: người tạo bản tin không được tự duyệt bản tin của chính mình (tách biệt người tạo / người duyệt).
+        /// Đổi thành true nếu nghiệp vụ cho phép Administrator tự duyệt.
+        /// </summary>
+        private const bool AllowSelfApproval = false;
 
         private readonly MyDbContext _context;
-        private readonly IBroadcastRealtimeDispatcher? _realtimeDispatcher;
-        private readonly IHubContext<DeviceHub>? _hubContext;
-        private readonly IDeviceConnectionManager? _connectionManager;
-        private readonly IDeviceCommandManager? _commandManager;
+        private readonly BroadcastScheduleConflictService _scheduleConflicts;
+        private readonly BroadcastSchedulerHostedService? _scheduler;
         private readonly ILogger<BroadcastService>? _logger;
 
         public BroadcastService(
             MyDbContext context,
-            IBroadcastRealtimeDispatcher? realtimeDispatcher = null,
-            IHubContext<DeviceHub>? hubContext = null,
-            IDeviceConnectionManager? connectionManager = null,
-            IDeviceCommandManager? commandManager = null,
-            ILogger<BroadcastService>? logger = null)
+            BroadcastSchedulerHostedService? scheduler = null,
+            ILogger<BroadcastService>? logger = null,
+            BroadcastScheduleConflictService? scheduleConflicts = null)
         {
             _context = context;
-            _realtimeDispatcher = realtimeDispatcher;
-            _hubContext = hubContext;
-            _connectionManager = connectionManager;
-            _commandManager = commandManager;
+            _scheduleConflicts = scheduleConflicts ?? new BroadcastScheduleConflictService(context);
+            _scheduler = scheduler;
             _logger = logger;
         }
 
@@ -59,25 +59,1423 @@ namespace MTC_System.Services
             Guid? deviceId = null,
             DateTimeOffset? startDateFrom = null,
             DateTimeOffset? startDateTo = null,
-            string? broadcastForm = null)
+            string? broadcastForm = null,
+            IReadOnlyCollection<Guid>? allowedFacilityIds = null)
         {
+            bool hasFacility = facilityId.HasValue && facilityId.Value != Guid.Empty;
+            bool hasOrganization = organizationId.HasValue && organizationId.Value != Guid.Empty;
+
+            // Không trả bản tin của mọi tổ chức khi thiếu phạm vi truy vấn.
+            if (allowedFacilityIds == null && !hasFacility && !hasOrganization)
+                return ApiResponse<PagedResult<BroadcastListResponseDto>>.Fail("Thiếu phạm vi truy vấn (tổ chức hoặc cơ sở).");
+
             var query = _context.Broadcasts
                 .AsNoTracking()
                 .Where(b => !b.IsDeleted);
 
-            if (facilityId.HasValue && facilityId.Value != Guid.Empty)
+            if (allowedFacilityIds != null)
+                query = query.Where(b => allowedFacilityIds.Contains(b.FacilityId));
+
+            if (hasFacility)
+                query = query.Where(b => b.FacilityId == facilityId!.Value);
+
+            if (hasOrganization)
+                query = query.Where(b => b.OrganizationId == organizationId!.Value);
+
+            return await ListCoreAsync(query, status, broadcastType, search, deviceId, startDateFrom, startDateTo,
+                broadcastForm, pageIndex, pageSize, requestingFacilityId, readOnlyView: false);
+        }
+
+        // =========================================================
+        // USR-BRD-03: XEM THÔNG TIN BẢN TIN CHI TIẾT
+        // =========================================================
+        public async Task<ApiResponse<BroadcastDetailResponseDto>> GetByIdAsync(Guid id, Guid? requestingFacilityId = null)
+        {
+            var broadcast = await _context.Broadcasts
+                .AsNoTracking()
+                .Include(b => b.Schedules.Where(s => !s.IsDeleted))
+                    .ThenInclude(s => s.TimeSlots.Where(t => !t.IsDeleted))
+                .Include(b => b.Schedules.Where(s => !s.IsDeleted))
+                    .ThenInclude(s => s.BroadcastDevices.Where(bd => !bd.IsDeleted))
+                .FirstOrDefaultAsync(b => b.Id == id && !b.IsDeleted);
+
+            if (broadcast == null)
             {
-                query = query.Where(b => b.FacilityId == facilityId.Value);
+                return ApiResponse<BroadcastDetailResponseDto>.Fail("Không tìm thấy bản tin!");
             }
 
-            if (organizationId.HasValue && organizationId.Value != Guid.Empty)
+            // Chỉ cho xem bản tin của chính cơ sở, cơ sở cha (xem, không sửa) hoặc cơ sở con.
+            var (allowedView, isFromParent) = await ResolveFacilityAccessAsync(requestingFacilityId, broadcast.FacilityId);
+            if (!allowedView)
             {
-                query = query.Where(b => b.OrganizationId == organizationId.Value);
+                return ApiResponse<BroadcastDetailResponseDto>.Fail("Bạn không có quyền xem bản tin này!");
             }
+
+            var facility = await _context.Facilities.AsNoTracking().FirstOrDefaultAsync(f => f.Id == broadcast.FacilityId);
+            string? mediaName = null;
+            if (broadcast.MediaId.HasValue)
+            {
+                var media = await _context.Media.AsNoTracking().FirstOrDefaultAsync(m => m.Id == broadcast.MediaId.Value);
+                mediaName = media?.MediaName;
+            }
+
+            string? playlistName = null;
+            int playlistDuration = 0;
+            if (broadcast.PlaylistId.HasValue)
+            {
+                var pl = await _context.Playlists.AsNoTracking().FirstOrDefaultAsync(p => p.Id == broadcast.PlaylistId.Value);
+                playlistName = pl?.PlaylistName;
+                playlistDuration = pl?.TotalDurationSeconds ?? 0;
+            }
+
+            var templateName = await _context.Templates.AsNoTracking().Where(item => item.Id == broadcast.TemplateId)
+                .Select(item => item.TemplateName).FirstOrDefaultAsync();
+
+            var creatorName = broadcast.CreatedBy is Guid creatorId
+                ? await _context.Users.AsNoTracking().Where(user => user.Id == creatorId)
+                    .Select(user => user.FullName).SingleOrDefaultAsync()
+                : null;
+
+            var allDeviceIds = broadcast.Schedules
+                .SelectMany(s => s.BroadcastDevices)
+                .Select(bd => bd.DeviceId)
+                .Distinct()
+                .ToList();
+
+            var devicesMap = await _context.Devices
+                .AsNoTracking()
+                .Where(d => allDeviceIds.Contains(d.Id))
+                .ToDictionaryAsync(d => d.Id, d => (d.DeviceName, d.DeviceCode));
+
+            bool isCurrentFacility = IsCurrentFacility(requestingFacilityId, broadcast.FacilityId);
+            bool isPriority = IsPriority(broadcast);
+            bool isDurationLocked = broadcast.ContentType == "Playlist";
+            var flags = GetActionFlags(broadcast.Status, isPriority, isCurrentFacility && !isFromParent);
+
+            var dto = new BroadcastDetailResponseDto
+            {
+                Id = broadcast.Id,
+                BroadcastCode = broadcast.BroadcastCode,
+                BroadcastName = broadcast.BroadcastName,
+                Description = CleanDescription(broadcast.Description),
+                BroadcastType = broadcast.BroadcastType,
+                Priority = broadcast.Priority,
+                Status = broadcast.Status,
+                IsDurationLocked = isDurationLocked,
+                RejectionReason = broadcast.RejectionReason,
+                ContentType = broadcast.ContentType,
+                MediaId = broadcast.MediaId,
+                MediaName = mediaName,
+                PlaylistId = broadcast.PlaylistId,
+                PlaylistName = playlistName,
+                TemplateId = broadcast.TemplateId,
+                TemplateName = templateName,
+                OrganizationId = broadcast.OrganizationId,
+                FacilityId = broadcast.FacilityId,
+                FacilityName = facility?.FacilityName,
+                ApprovedAt = broadcast.ApprovedAt,
+                ApprovedBy = broadcast.ApprovedBy,
+                CreatedAt = broadcast.CreatedAt,
+                CreatedBy = broadcast.CreatedBy,
+                CreatedByName = NormalizeCreatorName(creatorName),
+                UpdatedAt = broadcast.UpdatedAt,
+                CanEdit = flags.CanEdit,
+                CanDelete = flags.CanDelete,
+                CanApprove = flags.CanApprove,
+                CanReject = flags.CanReject,
+                CanCancel = flags.CanCancel,
+                CanPause = flags.CanPause,
+                CanResume = flags.CanResume,
+                IsFromParent = isFromParent,
+                Schedules = broadcast.Schedules.Select(s => new BroadcastScheduleResponseDto
+                {
+                    Id = s.Id,
+                    BroadcastId = s.BroadcastId,
+                    StartDate = s.StartDate,
+                    EndDate = s.EndDate,
+                    Timezone = s.TimeZoneId ?? BroadcastTiming.ResolveScheduleTimeZone(s.LegacyTimeZoneId).Id,
+                    TimeSlotsTimezone = BroadcastTiming.ResolveScheduleTimeZone(s.LegacyTimeZoneId).Id,
+                    RepeatType = s.RepeatType,
+                    RepeatDays = s.RepeatDays,
+                    IsLocked = s.IsLocked,
+                    TimeSlots = s.TimeSlots.Select(t => new BroadcastTimeSlotResponseDto
+                    {
+                        Id = t.Id,
+                        BroadcastScheduleId = t.BroadcastScheduleId,
+                        StartTime = t.StartTime,
+                        EndTime = t.EndTime,
+                        DurationSeconds = t.DurationSeconds,
+                        RepeatCount = isDurationLocked ? RepeatCountOf(t.DurationSeconds, playlistDuration) : 1
+                    }).ToList(),
+                    Devices = s.BroadcastDevices.Select(bd => new BroadcastDeviceResponseDto
+                    {
+                        Id = bd.Id,
+                        BroadcastScheduleId = bd.BroadcastScheduleId,
+                        DeviceId = bd.DeviceId,
+                        DeviceName = devicesMap.TryGetValue(bd.DeviceId, out var dInfo) ? dInfo.DeviceName : null,
+                        DeviceCode = dInfo.DeviceCode,
+                        DeviceStatus = bd.DeviceStatus,
+                        IsPreempted = bd.IsPreempted,
+                        PreemptedByBroadcastId = bd.PreemptedByBroadcastId
+                    }).ToList()
+                }).ToList()
+            };
+
+            return ApiResponse<BroadcastDetailResponseDto>.Ok(dto);
+        }
+
+        // =========================================================
+        // USR-BRD-02: THÊM BẢN TIN
+        // =========================================================
+        public async Task<ApiResponse<BroadcastDetailResponseDto>> CreateAsync(CreateBroadcastDto dto, Guid creatorId)
+        {
+            ValidatePlayMode(dto.PlayMode);
+            var creatorName = await RequireCreatorAsync(creatorId, dto.OrganizationId, dto.FacilityId);
+
+            var facility = await _context.Facilities.FirstOrDefaultAsync(f => f.Id == dto.FacilityId && f.OrganizationId == dto.OrganizationId && !f.IsDeleted && f.IsActive);
+            if (facility == null)
+            {
+                return ApiResponse<BroadcastDetailResponseDto>.Fail("Cơ sở trực thuộc không tồn tại hoặc đã bị xóa!");
+            }
+
+            var org = await _context.Organizations.FirstOrDefaultAsync(o => o.Id == dto.OrganizationId && !o.IsDeleted);
+            if (org == null)
+            {
+                return ApiResponse<BroadcastDetailResponseDto>.Fail("Tổ chức không tồn tại hoặc đã bị xóa!");
+            }
+
+            // Bắt buộc có ít nhất 1 lịch phát (mỗi lịch cần ≥ 1 khung giờ, kiểm tra trong ValidateSchedule).
+            if (dto.Schedules is null || !dto.Schedules.Any())
+                throw DeviceModuleException.BadRequest("Bản tin phải có ít nhất một lịch phát.");
+
+            bool isPriority = dto.Priority == 1 || dto.BroadcastType is "Ưu tiên" or "Khẩn cấp";
+            var content = await ResolveContentAsync(dto.ContentType, dto.MediaId, dto.PlaylistId, dto.TemplateId,
+                dto.OrganizationId, dto.FacilityId);
+            var description = CleanDescription(dto.Description);
+
+            string code = string.IsNullOrWhiteSpace(dto.BroadcastCode)
+                ? $"BC-{DateTime.UtcNow:yyyyMMdd}-{Guid.NewGuid().ToString()[..6].ToUpper()}"
+                : dto.BroadcastCode.Trim();
+
+            var codeExists = await _context.Broadcasts.AnyAsync(b => b.BroadcastCode == code);
+            if (codeExists)
+            {
+                return ApiResponse<BroadcastDetailResponseDto>.Fail($"Mã bản tin '{code}' đã tồn tại trong hệ thống!");
+            }
+
+            var broadcast = new Broadcast
+            {
+                BroadcastCode = code,
+                BroadcastName = dto.BroadcastName.Trim(),
+                Description = string.IsNullOrWhiteSpace(description) ? null : description,
+                BroadcastType = isPriority ? (dto.BroadcastType == "Khẩn cấp" ? "Khẩn cấp" : "Ưu tiên") : "Thường",
+                Priority = isPriority ? 1 : 2,
+                AllowScheduleOverwrite = dto.Overwrite || dto.Schedules.Any(schedule => schedule.Overwrite),
+                Status = "Chờ duyệt", // Mặc định khởi tạo luôn là "Chờ duyệt"
+                ContentType = content.Type,
+                MediaId = content.MediaId,
+                PlaylistId = content.PlaylistId,
+                TemplateId = content.TemplateId,
+                OrganizationId = dto.OrganizationId,
+                FacilityId = dto.FacilityId,
+                CreatedBy = creatorId,
+                CreatedAt = DateTimeOffset.UtcNow
+            };
+
+            foreach (var schedule in dto.Schedules)
+                broadcast.Schedules.Add(await BuildScheduleAsync(broadcast, schedule, content.PlaylistDuration));
+
+            // Các lịch trong cùng một bản tin không được chồng lấn nhau.
+            EnsureNoInternalOverlap(broadcast.Schedules.ToList());
+
+            _context.Broadcasts.Add(broadcast);
+            AddAudit(broadcast, "CREATE", creatorId, after: AuditData(broadcast, creatorName));
+            await NotifyApproversAsync(broadcast, creatorName, creatorId);
+            await _context.SaveChangesAsync();
+
+            return await GetByIdAsync(broadcast.Id);
+        }
+
+        // =========================================================
+        // API CHECK CONFLICT TRƯỚC KHI TẠO (CONFLICT ENGINE API)
+        // =========================================================
+        public async Task<ApiResponse<ConflictCheckResultDto>> CheckConflictApiAsync(CheckConflictRequestDto dto)
+        {
+            var calendarZone = ResolveRequestedTimeZone(dto.Timezone);
+            if (dto.StartDate.Year <= 1 || dto.EndDate.Year >= 9999 || dto.EndDate < dto.StartDate)
+                throw DeviceModuleException.BadRequest("Khoảng ngày kiểm tra lịch không hợp lệ.");
+            if (calendarZone is not null && dto.EndDate == dto.StartDate)
+                throw DeviceModuleException.BadRequest("Lịch có múi giờ phải kết thúc sau thời điểm bắt đầu.");
+            var broadcastMode = await _scheduleConflicts.GetBroadcastModeAsync(dto.OrganizationId);
+            List<Guid> targetDeviceIds;
+
+            if (broadcastMode == "Phát theo cơ sở")
+            {
+                targetDeviceIds = await _context.Devices
+                    .AsNoTracking()
+                    .Where(d => d.OrganizationId == dto.OrganizationId && d.FacilityId == dto.FacilityId && !d.IsDeleted)
+                    .Select(d => d.Id)
+                    .ToListAsync();
+            }
+            else
+            {
+                // Chỉ nhận thiết bị thuộc đúng tổ chức và chưa bị xóa.
+                var requested = (dto.DeviceIds ?? new List<Guid>()).Where(id => id != Guid.Empty).Distinct().ToList();
+                targetDeviceIds = await _context.Devices
+                    .AsNoTracking()
+                    .Where(d => requested.Contains(d.Id) && d.OrganizationId == dto.OrganizationId && !d.IsDeleted)
+                    .Select(d => d.Id)
+                    .ToListAsync();
+            }
+
+            var result = await _scheduleConflicts.CheckAsync(
+                dto.OrganizationId,
+                dto.FacilityId,
+                targetDeviceIds,
+                dto.StartDate,
+                dto.EndDate,
+                dto.RepeatType,
+                dto.RepeatDays,
+                dto.TimeSlots ?? [],
+                dto.ExcludeBroadcastId,
+                null,
+                calendarZone: calendarZone);
+
+            return ApiResponse<ConflictCheckResultDto>.Ok(result);
+        }
+
+        // =========================================================
+        // USR-BRD-04: CHỈNH SỬA (Chỉ sửa bản tin Chờ duyệt, khóa thời lượng Playlist)
+        // =========================================================
+        public async Task<ApiResponse<BroadcastDetailResponseDto>> UpdateAsync(Guid id, UpdateBroadcastDto dto, Guid? requestingFacilityId = null, Guid? actorId = null)
+        {
+            var failure = await RunSerializableAsync<ApiResponse<BroadcastDetailResponseDto>?>(async () =>
+            {
+                var broadcast = await BroadcastsWithSchedules().FirstOrDefaultAsync(b => b.Id == id && !b.IsDeleted);
+                if (broadcast == null)
+                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Không tìm thấy bản tin!");
+
+                // KIỂM TRA QUY TẮC: "Chỉ sửa bản tin Chờ duyệt"
+                if (broadcast.Status != "Chờ duyệt")
+                    return ApiResponse<BroadcastDetailResponseDto>.Fail($"Không thể chỉnh sửa bản tin khi đang ở trạng thái '{broadcast.Status}'. Chỉ sửa bản tin 'Chờ duyệt'!");
+
+                if (requestingFacilityId.HasValue && requestingFacilityId != broadcast.FacilityId)
+                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Chỉ được thao tác với bản tin thuộc cơ sở của mình.");
+
+                ValidatePlayMode(dto.PlayMode);
+
+                bool isPriority = dto.Priority == 1 || dto.BroadcastType == "Ưu tiên" || dto.BroadcastType == "Khẩn cấp";
+
+                var content = await ResolveContentAsync(dto.ContentType, dto.MediaId, dto.PlaylistId, dto.TemplateId,
+                    broadcast.OrganizationId, broadcast.FacilityId);
+                var description = CleanDescription(dto.Description);
+                int oldPlaylistDuration = await GetPlaylistDurationAsync(broadcast.PlaylistId);
+
+                var before = AuditData(broadcast);
+                broadcast.BroadcastName = dto.BroadcastName.Trim();
+                broadcast.Description = string.IsNullOrWhiteSpace(description) ? null : description;
+                broadcast.BroadcastType = isPriority ? (dto.BroadcastType == "Khẩn cấp" ? "Khẩn cấp" : "Ưu tiên") : "Thường";
+                broadcast.Priority = isPriority ? 1 : 2;
+                broadcast.ContentType = content.Type;
+                broadcast.MediaId = content.MediaId;
+                broadcast.PlaylistId = content.PlaylistId;
+                broadcast.TemplateId = content.TemplateId;
+                broadcast.UpdatedAt = DateTimeOffset.UtcNow;
+
+                if (dto.Schedules is not null)
+                {
+                    if (!dto.Schedules.Any())
+                        throw DeviceModuleException.BadRequest("Bản tin phải có ít nhất một lịch phát.");
+
+                    // Thay toàn bộ lịch => cờ ghi đè được tính lại theo yêu cầu mới (có thể tắt).
+                    broadcast.AllowScheduleOverwrite = dto.Schedules.Any(schedule => schedule.Overwrite);
+
+                    var replacements = new List<BroadcastSchedule>();
+                    foreach (var request in dto.Schedules)
+                        replacements.Add(await BuildScheduleAsync(broadcast, request, content.PlaylistDuration));
+
+                    EnsureNoInternalOverlap(replacements);
+
+                    foreach (var schedule in broadcast.Schedules.ToList())
+                        RemoveSchedule(schedule);
+                    foreach (var replacement in replacements)
+                        broadcast.Schedules.Add(replacement);
+                    _context.BroadcastSchedules.AddRange(replacements);
+                }
+                else
+                {
+                    foreach (var schedule in broadcast.Schedules.Where(s => !s.IsDeleted))
+                    {
+                        var zone = BroadcastTiming.ResolveScheduleTimeZone(schedule.LegacyTimeZoneId);
+                        var activeSlots = schedule.TimeSlots.Where(slot => !slot.IsDeleted).ToList();
+                        ValidateSchedule(schedule.StartDate, schedule.EndDate,
+                            activeSlots.Select(slot => (slot.StartTime, slot.EndTime)), isPriority, zone,
+                            BroadcastTiming.ResolveCalendarTimeZone(schedule.TimeZoneId));
+
+                        // Tính lại thời lượng thống nhất với cách hiển thị (làm tròn) và xử lý đổi loại nội dung.
+                        foreach (var slot in activeSlots)
+                        {
+                            if (content.PlaylistDuration > 0)
+                            {
+                                int repetitions = oldPlaylistDuration > 0 ? RepeatCountOf(slot.DurationSeconds, oldPlaylistDuration) : 1;
+                                slot.DurationSeconds = CalculateDuration(content.PlaylistDuration, repetitions);
+                            }
+                            else if (oldPlaylistDuration > 0)
+                            {
+                                // Đổi từ Playlist sang File/Template: bỏ thời lượng cũ của playlist.
+                                slot.DurationSeconds = (int)IntervalOf(slot.StartTime, slot.EndTime).TotalSeconds;
+                            }
+                        }
+                    }
+                }
+
+                AddAudit(broadcast, "UPDATE", actorId, before, AuditData(broadcast));
+                await _context.SaveChangesAsync();
+                return null;
+            });
+
+            if (failure != null)
+                return failure;
+
+            _context.ChangeTracker.Clear();
+            return await GetByIdAsync(id, requestingFacilityId);
+        }
+
+        // =========================================================
+        // USR-BRD-05: XÓA (Chỉ xóa bản tin Chờ duyệt, Từ chối duyệt hoặc Đã hủy)
+        // =========================================================
+        public async Task<ApiResponse<bool>> DeleteAsync(Guid id, Guid? requestingFacilityId = null, Guid? actorId = null)
+        {
+            var failure = await RunSerializableAsync<ApiResponse<bool>?>(async () =>
+            {
+                var broadcast = await BroadcastsWithSchedules().FirstOrDefaultAsync(b => b.Id == id && !b.IsDeleted);
+                if (broadcast == null)
+                    return ApiResponse<bool>.Fail("Không tìm thấy bản tin!");
+
+                if (requestingFacilityId.HasValue && requestingFacilityId != broadcast.FacilityId)
+                    return ApiResponse<bool>.Fail("Chỉ được thao tác với bản tin thuộc cơ sở của mình.");
+
+                // KIỂM TRA QUY TẮC: "chỉ xóa bản tin Chờ duyệt, Từ chối duyệt, Đã hủy"
+                if (!CanDeleteStatus(broadcast.Status))
+                    return ApiResponse<bool>.Fail($"Không thể xóa bản tin đang ở trạng thái '{broadcast.Status}'. Chỉ xóa bản tin Chờ duyệt, Từ chối duyệt hoặc Đã hủy!");
+
+                var before = AuditData(broadcast);
+                broadcast.IsDeleted = true;
+                broadcast.UpdatedAt = DateTimeOffset.UtcNow;
+                foreach (var schedule in broadcast.Schedules.ToList())
+                    RemoveSchedule(schedule);
+
+                AddAudit(broadcast, "DELETE", actorId, before, null);
+                await _context.SaveChangesAsync();
+                return null;
+            });
+
+            return failure ?? ApiResponse<bool>.Ok(true, "Xóa bản tin thành công!");
+        }
+
+        // =========================================================
+        // USR-BRD-06: DUYỆT (Kiểm tra lịch phát, bản tin ưu tiên đè tin trước)
+        // actorId: lấy từ token của người gọi (controller truyền vào). Nếu null mới dùng dto.ApprovedBy.
+        // =========================================================
+        public async Task<ApiResponse<BroadcastDetailResponseDto>> ApproveAsync(
+            Guid id, ApproveBroadcastDto dto, Guid? requestingFacilityId = null, Guid? actorId = null)
+        {
+            Guid? approver = actorId ?? dto.ApprovedBy;
+
+            await RunSerializableAsync(async () =>
+            {
+                var broadcast = await BroadcastsWithSchedules().FirstOrDefaultAsync(b => b.Id == id && !b.IsDeleted)
+                    ?? throw DeviceModuleException.NotFound("Không tìm thấy bản tin.");
+
+                if (requestingFacilityId.HasValue && requestingFacilityId != broadcast.FacilityId)
+                    throw DeviceModuleException.Forbidden("Chỉ được duyệt bản tin thuộc cơ sở của mình.");
+                if (broadcast.Status != "Chờ duyệt")
+                    throw DeviceModuleException.BadRequest("Chỉ duyệt bản tin Chờ duyệt.");
+
+                // Người duyệt phải có vai trò Approver/Administrator, đúng tổ chức/cơ sở, không tự duyệt.
+                await RequireApproverAsync(approver, broadcast, forbidSelf: true);
+
+                // Bản tin phải có lịch hợp lệ.
+                if (!broadcast.Schedules.Any() || broadcast.Schedules.Any(s => !s.TimeSlots.Any()))
+                    throw DeviceModuleException.BadRequest("Bản tin chưa có lịch phát hoặc khung giờ hợp lệ.");
+
+                // Không duyệt bản tin có toàn bộ lịch đã nằm trong quá khứ.
+                if (broadcast.Schedules.All(s =>
+                    IsExpired(s.EndDate, BroadcastTiming.ResolveCalendarTimeZone(s.TimeZoneId) ??
+                        BroadcastTiming.ResolveScheduleTimeZone(s.LegacyTimeZoneId))))
+                    throw DeviceModuleException.BadRequest("Lịch phát đã qua, không thể duyệt bản tin.");
+
+                bool priority = IsPriority(broadcast);
+                bool requestOverwrite = broadcast.AllowScheduleOverwrite || dto.Overwrite;
+                var conflicts = new HashSet<Guid>();
+                foreach (var schedule in broadcast.Schedules)
+                {
+                    var deviceIds = schedule.BroadcastDevices.Select(device => device.DeviceId).ToList();
+                    if (deviceIds.Count == 0)
+                        deviceIds = await GetFacilityDevicesAsync(broadcast.FacilityId, broadcast.OrganizationId);
+                    var result = await _scheduleConflicts.CheckAsync(broadcast.OrganizationId, broadcast.FacilityId, deviceIds,
+                        schedule.StartDate, schedule.EndDate, schedule.RepeatType, schedule.RepeatDays,
+                        schedule.TimeSlots.Select(slot => new CreateBroadcastTimeSlotDto
+                        {
+                            StartTime = slot.StartTime,
+                            EndTime = slot.EndTime
+                        }).ToList(), broadcast.Id, null, schedule.LegacyTimeZoneId,
+                        BroadcastTiming.ResolveCalendarTimeZone(schedule.TimeZoneId));
+                    conflicts.UnionWith(result.ConflictingBroadcasts.Select(item => item.BroadcastId));
+                }
+
+                // Dùng chung một quy tắc ghi đè với lúc tạo lịch.
+                if (conflicts.Count > 0 && !await CanOverrideAsync(broadcast, priority, requestOverwrite, conflicts.ToList()))
+                    throw DeviceModuleException.Conflict(priority
+                        ? "Lịch phát đang trùng. Bản tin ưu tiên không được đè bản tin ưu tiên khác hoặc bản tin của cơ sở cha."
+                        : "Lịch phát đang trùng. Chỉ bản tin ưu tiên hoặc tin cha được phép ghi đè lịch con.");
+
+                var before = AuditData(broadcast);
+                // Chỉ lưu cờ ghi đè khi thực sự dùng để ghi đè.
+                broadcast.AllowScheduleOverwrite = conflicts.Count > 0 && (requestOverwrite || priority);
+                broadcast.Status = "Chưa phát";
+                broadcast.ApprovedAt = DateTimeOffset.UtcNow;
+                broadcast.ApprovedBy = approver!.Value; // người duyệt lấy từ token
+                broadcast.RejectionReason = null;
+                broadcast.UpdatedAt = broadcast.ApprovedAt;
+                AddAudit(broadcast, "APPROVE", approver, before, AuditData(broadcast));
+                await NotifyCreatorAsync(broadcast, approver, approved: true);
+                await _context.SaveChangesAsync();
+                return true;
+            });
+
+            await RefreshPlaybackAsync();
+            _context.ChangeTracker.Clear();
+            return await GetByIdAsync(id, requestingFacilityId);
+        }
+
+        // =========================================================
+        // USR-BRD-07: TỪ CHỐI PHÊ DUYỆT (Chỉ với bản tin Chờ duyệt. Lý do tối đa 510 ký tự)
+        // =========================================================
+        public async Task<ApiResponse<BroadcastDetailResponseDto>> RejectAsync(
+            Guid id, RejectBroadcastDto dto, Guid? requestingFacilityId = null, Guid? actorId = null)
+        {
+            Guid? rejector = actorId ?? dto.RejectedBy;
+
+            var failure = await RunSerializableAsync<ApiResponse<BroadcastDetailResponseDto>?>(async () =>
+            {
+                var broadcast = await BroadcastsWithSchedules().FirstOrDefaultAsync(b => b.Id == id && !b.IsDeleted);
+                if (broadcast == null)
+                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Không tìm thấy bản tin!");
+
+                if (requestingFacilityId.HasValue && requestingFacilityId != broadcast.FacilityId)
+                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Chỉ được thao tác với bản tin thuộc cơ sở của mình.");
+
+                if (broadcast.Status != "Chờ duyệt")
+                    return ApiResponse<BroadcastDetailResponseDto>.Fail($"Bản tin đang ở trạng thái '{broadcast.Status}'. Chỉ từ chối bản tin Chờ duyệt!");
+
+                // Phải là người có quyền duyệt.
+                await RequireApproverAsync(rejector, broadcast, forbidSelf: false);
+
+                // KIỂM TRA QUY TẮC: "từ chối duyệt bắt buộc nhập lý do tối đa 510 ký tự"
+                if (string.IsNullOrWhiteSpace(dto.RejectionReason))
+                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Bắt buộc phải nhập lý do từ chối!");
+                var reason = dto.RejectionReason.Trim();
+                if (reason.Length > MaxReasonLength)
+                    return ApiResponse<BroadcastDetailResponseDto>.Fail($"Lý do từ chối tối đa {MaxReasonLength} ký tự! Bạn đã nhập {reason.Length} ký tự.");
+
+                var before = AuditData(broadcast);
+                broadcast.Status = "Từ chối duyệt";
+                broadcast.RejectionReason = reason;
+                // Không ghi ApprovedAt/ApprovedBy cho bản tin bị từ chối; người từ chối được lưu trong audit log.
+                broadcast.ApprovedAt = null;
+                broadcast.ApprovedBy = null;
+                broadcast.UpdatedAt = DateTimeOffset.UtcNow;
+
+                AddAudit(broadcast, "REJECT", rejector, before, AuditData(broadcast));
+                await NotifyCreatorAsync(broadcast, rejector, approved: false);
+                await _context.SaveChangesAsync();
+                return null;
+            });
+
+            if (failure != null)
+                return failure;
+
+            _context.ChangeTracker.Clear();
+            return await GetByIdAsync(id, requestingFacilityId);
+        }
+
+        // =========================================================
+        // USR-BRD-08: HỦY BẢN TIN (Chỉ hủy bản tin Đã duyệt)
+        // =========================================================
+        public async Task<ApiResponse<bool>> CancelAsync(Guid id, CancelBroadcastDto dto, Guid? requestingFacilityId = null, Guid? actorId = null)
+        {
+            var reason = dto.Reason?.Trim();
+            if (reason is { Length: > MaxReasonLength })
+                return ApiResponse<bool>.Fail($"Lý do hủy tối đa {MaxReasonLength} ký tự!");
+
+            var failure = await RunSerializableAsync<ApiResponse<bool>?>(async () =>
+            {
+                var broadcast = await BroadcastsWithSchedules().FirstOrDefaultAsync(b => b.Id == id && !b.IsDeleted);
+                if (broadcast == null)
+                    return ApiResponse<bool>.Fail("Không tìm thấy bản tin!");
+
+                if (requestingFacilityId.HasValue && requestingFacilityId != broadcast.FacilityId)
+                    return ApiResponse<bool>.Fail("Chỉ được thao tác với bản tin thuộc cơ sở của mình.");
+
+                // KIỂM TRA QUY TẮC: "chỉ hủy bản tin Đã duyệt"
+                if (!Broadcast.ApprovedStatuses.Contains(broadcast.Status))
+                    return ApiResponse<bool>.Fail($"Không thể hủy bản tin đang ở trạng thái '{broadcast.Status}'. Chỉ hủy bản tin Đã duyệt!");
+
+                var before = AuditData(broadcast);
+                broadcast.Status = "Đã hủy";
+                broadcast.UpdatedAt = DateTimeOffset.UtcNow;
+
+                // Không nhét lý do vào Description (tràn cột, lặp); lý do hủy được lưu trong audit log.
+                AddAudit(broadcast, "CANCEL", actorId, before, AuditData(broadcast, note: string.IsNullOrEmpty(reason) ? null : $"Lý do hủy: {reason}"));
+                await _context.SaveChangesAsync();
+                return null;
+            });
+
+            if (failure != null)
+                return failure;
+
+            await RefreshPlaybackAsync();
+            return ApiResponse<bool>.Ok(true, "Đã hủy bản tin thành công!");
+        }
+
+        // =========================================================
+        // USR-BRD-09: DỪNG PHÁT (Chỉ với bản tin Đang phát; không áp dụng cho bản tin ưu tiên)
+        // =========================================================
+        public async Task<ApiResponse<BroadcastDetailResponseDto>> PauseAsync(Guid id, PauseBroadcastDto dto, Guid? requestingFacilityId = null, Guid? actorId = null)
+        {
+            var failure = await RunSerializableAsync<ApiResponse<BroadcastDetailResponseDto>?>(async () =>
+            {
+                var broadcast = await BroadcastsWithSchedules().FirstOrDefaultAsync(b => b.Id == id && !b.IsDeleted);
+                if (broadcast == null)
+                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Không tìm thấy bản tin!");
+
+                if (requestingFacilityId.HasValue && requestingFacilityId != broadcast.FacilityId)
+                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Chỉ được thao tác với bản tin thuộc cơ sở của mình.");
+
+                // KIỂM TRA QUY TẮC: "Bản tin ưu tiên: không áp dụng dừng phát/tiếp tục phát"
+                if (IsPriority(broadcast))
+                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Bản tin ưu tiên không áp dụng tính năng tạm dừng phát!");
+
+                if (broadcast.Status != "Đang phát")
+                    return ApiResponse<BroadcastDetailResponseDto>.Fail($"Bản tin đang ở trạng thái '{broadcast.Status}'. Chỉ dừng phát bản tin Đang phát!");
+
+                var before = AuditData(broadcast);
+                var now = DateTimeOffset.UtcNow;
+                broadcast.Status = "Tạm ngưng";
+                broadcast.UpdatedAt = now;
+
+                foreach (var bd in broadcast.Schedules.SelectMany(s => s.BroadcastDevices))
+                {
+                    if (bd.DeviceStatus == "Đang phát")
+                    {
+                        bd.DeviceStatus = "Tạm ngưng";
+                        bd.UpdatedAt = now;
+                    }
+                }
+
+                AddAudit(broadcast, "PAUSE", actorId, before, AuditData(broadcast));
+                await _context.SaveChangesAsync();
+                return null;
+            });
+
+            if (failure != null)
+                return failure;
+
+            await RefreshPlaybackAsync();
+            _context.ChangeTracker.Clear();
+            return await GetByIdAsync(id, requestingFacilityId);
+        }
+
+        // =========================================================
+        // USR-BRD-10: TIẾP TỤC PHÁT (Chỉ với bản tin Tạm ngưng; không áp dụng cho bản tin ưu tiên)
+        // =========================================================
+        public async Task<ApiResponse<BroadcastDetailResponseDto>> ResumeAsync(Guid id, Guid? requestingFacilityId = null, Guid? actorId = null)
+        {
+            var failure = await RunSerializableAsync<ApiResponse<BroadcastDetailResponseDto>?>(async () =>
+            {
+                var broadcast = await BroadcastsWithSchedules().FirstOrDefaultAsync(b => b.Id == id && !b.IsDeleted);
+                if (broadcast == null)
+                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Không tìm thấy bản tin!");
+
+                if (requestingFacilityId.HasValue && requestingFacilityId != broadcast.FacilityId)
+                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Chỉ được thao tác với bản tin thuộc cơ sở của mình.");
+
+                // KIỂM TRA QUY TẮC: "Bản tin ưu tiên: không áp dụng dừng phát/tiếp tục phát"
+                if (IsPriority(broadcast))
+                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Bản tin ưu tiên không áp dụng tính năng tiếp tục phát!");
+
+                if (broadcast.Status != "Tạm ngưng")
+                    return ApiResponse<BroadcastDetailResponseDto>.Fail($"Bản tin đang ở trạng thái '{broadcast.Status}'. Chỉ tiếp tục phát bản tin Tạm ngưng!");
+
+                var before = AuditData(broadcast);
+                var now = DateTimeOffset.UtcNow;
+                broadcast.Status = "Chờ phát";
+                broadcast.UpdatedAt = now;
+
+                // Trả trạng thái thiết bị về "Chờ phát" để scheduler phát lại (đối xứng với Pause).
+                foreach (var bd in broadcast.Schedules.SelectMany(s => s.BroadcastDevices))
+                {
+                    if (bd.DeviceStatus == "Tạm ngưng")
+                    {
+                        bd.DeviceStatus = "Chờ phát";
+                        bd.UpdatedAt = now;
+                    }
+                }
+
+                AddAudit(broadcast, "RESUME", actorId, before, AuditData(broadcast));
+                await _context.SaveChangesAsync();
+                return null;
+            });
+
+            if (failure != null)
+                return failure;
+
+            await RefreshPlaybackAsync();
+            _context.ChangeTracker.Clear();
+            return await GetByIdAsync(id, requestingFacilityId);
+        }
+
+        // =========================================================
+        // USR-BRD-11: BẢN TIN CƠ SỞ CON (Xem danh sách bản tin của cơ sở con)
+        // =========================================================
+        public async Task<ApiResponse<PagedResult<BroadcastListResponseDto>>> GetSubFacilityBroadcastsAsync(
+            Guid parentFacilityId,
+            string? search,
+            string? status = null,
+            string? broadcastType = null,
+            int pageIndex = 1,
+            int pageSize = 10,
+            Guid? subFacilityId = null,
+            Guid? deviceId = null,
+            DateTimeOffset? startDateFrom = null,
+            DateTimeOffset? startDateTo = null,
+            string? broadcastForm = null)
+        {
+            var parent = await _context.Facilities.AsNoTracking().FirstOrDefaultAsync(f => f.Id == parentFacilityId && !f.IsDeleted);
+            if (parent == null)
+            {
+                return ApiResponse<PagedResult<BroadcastListResponseDto>>.Fail("Không tìm thấy cơ sở cha!");
+            }
+
+            pageIndex = NormalizePageIndex(pageIndex);
+            pageSize = NormalizePageSize(pageSize);
+
+            var subFacilityIds = await GetAllSubFacilityIdsAsync(parentFacilityId);
+            if (!subFacilityIds.Any())
+            {
+                var emptyResult = PagedResult<BroadcastListResponseDto>.Create(new List<BroadcastListResponseDto>(), 0, pageIndex, pageSize);
+                return ApiResponse<PagedResult<BroadcastListResponseDto>>.Ok(emptyResult);
+            }
+
+            if (subFacilityId.HasValue && subFacilityId.Value != Guid.Empty)
+                subFacilityIds = subFacilityIds.Where(id => id == subFacilityId.Value).ToList();
+
+            var query = _context.Broadcasts
+                .AsNoTracking()
+                .Where(b => !b.IsDeleted && b.OrganizationId == parent.OrganizationId && subFacilityIds.Contains(b.FacilityId));
+
+            return await ListCoreAsync(query, status, broadcastType, search, deviceId, startDateFrom, startDateTo,
+                broadcastForm, pageIndex, pageSize, parentFacilityId, readOnlyView: true);
+        }
+
+        // =========================================================
+        // USR-BRD-11: XEM CHI TIẾT BẢN TIN CỦA CƠ SỞ CON
+        // =========================================================
+        public async Task<ApiResponse<BroadcastDetailResponseDto>> GetSubFacilityBroadcastDetailAsync(
+            Guid parentFacilityId,
+            Guid broadcastId)
+        {
+            var subFacilityIds = await GetAllSubFacilityIdsAsync(parentFacilityId);
+            var broadcast = await _context.Broadcasts
+                .AsNoTracking()
+                .FirstOrDefaultAsync(b => b.Id == broadcastId && !b.IsDeleted);
+
+            if (broadcast == null)
+            {
+                return ApiResponse<BroadcastDetailResponseDto>.Fail("Không tìm thấy bản tin!");
+            }
+
+            if (!subFacilityIds.Contains(broadcast.FacilityId))
+            {
+                return ApiResponse<BroadcastDetailResponseDto>.Fail("Bản tin không thuộc cơ sở con trực thuộc của bạn!");
+            }
+
+            return await GetByIdAsync(broadcastId, parentFacilityId);
+        }
+
+        // =========================================================
+        // QUẢN LÝ LỊCH PHÁT (BROADCAST SCHEDULES)
+        // =========================================================
+
+        public async Task<ApiResponse<List<BroadcastScheduleResponseDto>>> GetSchedulesAsync(Guid broadcastId, Guid? requestingFacilityId = null)
+        {
+            var broadcast = await _context.Broadcasts.AsNoTracking().FirstOrDefaultAsync(b => b.Id == broadcastId && !b.IsDeleted);
+            if (broadcast == null)
+                return ApiResponse<List<BroadcastScheduleResponseDto>>.Fail("Không tìm thấy bản tin!");
+
+            // Kiểm tra phạm vi cơ sở.
+            var (allowedView, _) = await ResolveFacilityAccessAsync(requestingFacilityId, broadcast.FacilityId);
+            if (!allowedView)
+                return ApiResponse<List<BroadcastScheduleResponseDto>>.Fail("Bạn không có quyền xem lịch phát của bản tin này!");
+
+            var schedules = await _context.BroadcastSchedules
+                .AsNoTracking()
+                .Where(s => s.BroadcastId == broadcastId && !s.IsDeleted)
+                .Include(s => s.TimeSlots.Where(t => !t.IsDeleted))
+                .Include(s => s.BroadcastDevices.Where(bd => !bd.IsDeleted))
+                .ToListAsync();
+
+            int playlistDuration = 0;
+            if (broadcast.PlaylistId.HasValue)
+            {
+                var pl = await _context.Playlists.AsNoTracking().FirstOrDefaultAsync(p => p.Id == broadcast.PlaylistId.Value);
+                playlistDuration = pl?.TotalDurationSeconds ?? 0;
+            }
+
+            var deviceIds = schedules.SelectMany(s => s.BroadcastDevices).Select(bd => bd.DeviceId).Distinct().ToList();
+            var devicesMap = await _context.Devices
+                .AsNoTracking()
+                .Where(d => deviceIds.Contains(d.Id))
+                .ToDictionaryAsync(d => d.Id, d => (d.DeviceName, d.DeviceCode));
+
+            var result = schedules.Select(s => new BroadcastScheduleResponseDto
+            {
+                Id = s.Id,
+                BroadcastId = s.BroadcastId,
+                StartDate = s.StartDate,
+                EndDate = s.EndDate,
+                Timezone = s.TimeZoneId ?? BroadcastTiming.ResolveScheduleTimeZone(s.LegacyTimeZoneId).Id,
+                TimeSlotsTimezone = BroadcastTiming.ResolveScheduleTimeZone(s.LegacyTimeZoneId).Id,
+                RepeatType = s.RepeatType,
+                RepeatDays = s.RepeatDays,
+                IsLocked = s.IsLocked,
+                TimeSlots = s.TimeSlots.Select(t => new BroadcastTimeSlotResponseDto
+                {
+                    Id = t.Id,
+                    BroadcastScheduleId = t.BroadcastScheduleId,
+                    StartTime = t.StartTime,
+                    EndTime = t.EndTime,
+                    DurationSeconds = t.DurationSeconds,
+                    RepeatCount = RepeatCountOf(t.DurationSeconds, playlistDuration)
+                }).ToList(),
+                Devices = s.BroadcastDevices.Select(bd => new BroadcastDeviceResponseDto
+                {
+                    Id = bd.Id,
+                    BroadcastScheduleId = bd.BroadcastScheduleId,
+                    DeviceId = bd.DeviceId,
+                    DeviceName = devicesMap.TryGetValue(bd.DeviceId, out var dInfo) ? dInfo.DeviceName : null,
+                    DeviceCode = dInfo.DeviceCode,
+                    DeviceStatus = bd.DeviceStatus,
+                    IsPreempted = bd.IsPreempted,
+                    PreemptedByBroadcastId = bd.PreemptedByBroadcastId
+                }).ToList()
+            }).ToList();
+
+            return ApiResponse<List<BroadcastScheduleResponseDto>>.Ok(result);
+        }
+
+        public async Task<ApiResponse<BroadcastScheduleResponseDto>> AddScheduleAsync(
+            Guid broadcastId, CreateBroadcastScheduleDto dto, Guid? actorId = null, Guid? requestingFacilityId = null)
+        {
+            var scheduleId = await RunSerializableAsync(async () =>
+            {
+                var broadcast = await FindEditableBroadcastAsync(broadcastId, requestingFacilityId);
+                var before = AuditData(broadcast);
+                var schedule = await BuildScheduleAsync(broadcast, dto, await GetPlaylistDurationAsync(broadcast.PlaylistId));
+
+                var all = broadcast.Schedules.Where(s => !s.IsDeleted).ToList();
+                all.Add(schedule);
+                EnsureNoInternalOverlap(all);
+
+                broadcast.AllowScheduleOverwrite |= dto.Overwrite;
+                broadcast.Schedules.Add(schedule);
+                _context.BroadcastSchedules.Add(schedule);
+                await SaveScheduleChangeAsync(broadcast, actorId, before);
+                return schedule.Id;
+            });
+
+            _context.ChangeTracker.Clear();
+            var schedules = await GetSchedulesAsync(broadcastId, requestingFacilityId);
+            return ApiResponse<BroadcastScheduleResponseDto>.Ok(schedules.Data!.Single(item => item.Id == scheduleId), "Thêm lịch phát thành công!");
+        }
+
+        public async Task<ApiResponse<BroadcastScheduleResponseDto>> UpdateScheduleAsync(
+            Guid scheduleId, UpdateBroadcastScheduleDto dto, Guid? actorId = null, Guid? requestingFacilityId = null)
+        {
+            var broadcastId = await RunSerializableAsync(async () =>
+            {
+                var (broadcast, schedule) = await FindEditableScheduleAsync(scheduleId, requestingFacilityId);
+                var before = AuditData(broadcast);
+                var replacement = await BuildScheduleAsync(broadcast, new CreateBroadcastScheduleDto
+                {
+                    StartDate = dto.StartDate,
+                    EndDate = dto.EndDate,
+                    Timezone = string.IsNullOrWhiteSpace(dto.Timezone) ? schedule.TimeZoneId : dto.Timezone,
+                    RepeatType = dto.RepeatType,
+                    RepeatDays = dto.RepeatDays,
+                    DeviceIds = dto.DeviceIds,
+                    TimeSlots = dto.TimeSlots,
+                    Overwrite = dto.Overwrite
+                }, await GetPlaylistDurationAsync(broadcast.PlaylistId), scheduleId);
+
+                var others = broadcast.Schedules.Where(s => s.Id != scheduleId && !s.IsDeleted).ToList();
+                others.Add(replacement);
+                EnsureNoInternalOverlap(others);
+
+                broadcast.AllowScheduleOverwrite |= dto.Overwrite;
+                schedule.StartDate = replacement.StartDate;
+                schedule.EndDate = replacement.EndDate;
+                schedule.LegacyTimeZoneId = replacement.LegacyTimeZoneId;
+                schedule.TimeZoneId = replacement.TimeZoneId;
+                schedule.RepeatType = replacement.RepeatType;
+                schedule.RepeatDays = replacement.RepeatDays;
+                schedule.UpdatedAt = DateTimeOffset.UtcNow;
+                RemoveScheduleItems(schedule);
+                foreach (var slot in replacement.TimeSlots)
+                {
+                    slot.BroadcastScheduleId = schedule.Id;
+                    schedule.TimeSlots.Add(slot);
+                    _context.BroadcastTimeSlots.Add(slot);
+                }
+                foreach (var device in replacement.BroadcastDevices)
+                {
+                    device.BroadcastScheduleId = schedule.Id;
+                    schedule.BroadcastDevices.Add(device);
+                    _context.BroadcastDevices.Add(device);
+                }
+
+                await SaveScheduleChangeAsync(broadcast, actorId, before);
+                return broadcast.Id;
+            });
+
+            _context.ChangeTracker.Clear();
+            var schedules = await GetSchedulesAsync(broadcastId, requestingFacilityId);
+            return ApiResponse<BroadcastScheduleResponseDto>.Ok(schedules.Data!.Single(item => item.Id == scheduleId), "Cập nhật lịch phát thành công!");
+        }
+
+        public async Task<ApiResponse<bool>> DeleteScheduleAsync(Guid scheduleId, Guid? actorId = null, Guid? requestingFacilityId = null)
+        {
+            await RunSerializableAsync(async () =>
+            {
+                var (broadcast, schedule) = await FindEditableScheduleAsync(scheduleId, requestingFacilityId);
+
+                // Không để bản tin Chờ duyệt không còn lịch nào.
+                if (broadcast.Schedules.Count(s => !s.IsDeleted) <= 1)
+                    throw DeviceModuleException.BadRequest("Bản tin phải có ít nhất một lịch phát.");
+
+                var before = AuditData(broadcast);
+                RemoveSchedule(schedule);
+                await SaveScheduleChangeAsync(broadcast, actorId, before);
+                return true;
+            });
+
+            return ApiResponse<bool>.Ok(true, "Xóa lịch phát thành công!");
+        }
+
+        private async Task<Broadcast> FindEditableBroadcastAsync(Guid id, Guid? requestingFacilityId)
+        {
+            var broadcast = await BroadcastsWithSchedules().SingleOrDefaultAsync(b => b.Id == id && !b.IsDeleted)
+                ?? throw DeviceModuleException.NotFound("Không tìm thấy bản tin.");
+            if (requestingFacilityId.HasValue && requestingFacilityId != broadcast.FacilityId)
+                throw DeviceModuleException.Forbidden("Chỉ được thao tác với bản tin thuộc cơ sở của mình.");
+            if (broadcast.Status != "Chờ duyệt")
+                throw DeviceModuleException.BadRequest("Chỉ được thay đổi lịch của bản tin Chờ duyệt.");
+            return broadcast;
+        }
+
+        private async Task<(Broadcast Broadcast, BroadcastSchedule Schedule)> FindEditableScheduleAsync(Guid id, Guid? requestingFacilityId)
+        {
+            var broadcastId = await _context.BroadcastSchedules.AsNoTracking().Where(schedule => schedule.Id == id && !schedule.IsDeleted)
+                .Select(schedule => (Guid?)schedule.BroadcastId).SingleOrDefaultAsync()
+                ?? throw DeviceModuleException.NotFound("Không tìm thấy lịch phát.");
+            var broadcast = await FindEditableBroadcastAsync(broadcastId, requestingFacilityId);
+            var schedule = broadcast.Schedules.SingleOrDefault(item => item.Id == id)
+                ?? throw DeviceModuleException.NotFound("Không tìm thấy lịch phát.");
+            if (schedule.IsLocked)
+                throw DeviceModuleException.BadRequest("Lịch phát đã bị khóa.");
+            return (broadcast, schedule);
+        }
+
+        private async Task SaveScheduleChangeAsync(Broadcast broadcast, Guid? actorId, string before)
+        {
+            broadcast.UpdatedAt = DateTimeOffset.UtcNow;
+            AddAudit(broadcast, "UPDATE", actorId, before, AuditData(broadcast));
+            await _context.SaveChangesAsync();
+        }
+
+        private async Task<BroadcastSchedule> BuildScheduleAsync(
+            Broadcast broadcast, CreateBroadcastScheduleDto dto, int playlistDuration, Guid? excludeScheduleId = null)
+        {
+            var slots = dto.TimeSlots ?? [];
+            var repeatType = string.IsNullOrWhiteSpace(dto.RepeatType) ? "Không lặp" : dto.RepeatType.Trim();
+            var calendarZone = ResolveRequestedTimeZone(dto.Timezone);
+            bool priority = IsPriority(broadcast);
+            ValidateSchedule(dto.StartDate, dto.EndDate, slots.Select(slot => (slot.StartTime, slot.EndTime)),
+                priority, TimeZoneInfo.Utc, calendarZone);
+
+            // Không cho lập lịch nằm hoàn toàn trong quá khứ.
+            if (IsExpired(dto.EndDate, calendarZone ?? TimeZoneInfo.Utc))
+                throw DeviceModuleException.BadRequest("Lịch phát đã nằm trong quá khứ.");
+
+            string mode = await _scheduleConflicts.GetBroadcastModeAsync(broadcast.OrganizationId);
+            List<Guid> deviceIds;
+            if (mode == "Phát theo cơ sở")
+            {
+                deviceIds = await GetFacilityDevicesAsync(broadcast.FacilityId, broadcast.OrganizationId);
+            }
+            else
+            {
+                deviceIds = await ValidateRequestedDevicesAsync(broadcast, dto.DeviceIds);
+            }
+
+            var conflict = await _scheduleConflicts.CheckAsync(broadcast.OrganizationId, broadcast.FacilityId, deviceIds,
+                dto.StartDate, dto.EndDate, repeatType, dto.RepeatDays, slots, broadcast.Id, excludeScheduleId,
+                calendarZone: calendarZone);
+            if (conflict.HasConflict)
+            {
+                var ids = conflict.ConflictingBroadcasts.Select(item => item.BroadcastId).Distinct().ToList();
+                // Cùng một quy tắc ghi đè với lúc duyệt.
+                if (!await CanOverrideAsync(broadcast, priority, dto.Overwrite || broadcast.AllowScheduleOverwrite, ids))
+                    throw DeviceModuleException.BadRequest(conflict.SummaryMessage);
+            }
+
+            var schedule = new BroadcastSchedule
+            {
+                BroadcastId = broadcast.Id,
+                StartDate = dto.StartDate.ToUniversalTime(),
+                EndDate = dto.EndDate.ToUniversalTime(),
+                TimeZoneId = calendarZone?.Id,
+                RepeatType = repeatType,
+                RepeatDays = dto.RepeatDays
+            };
+            foreach (var slot in slots)
+            {
+                var interval = IntervalOf(slot.StartTime, slot.EndTime);
+                int duration = playlistDuration > 0 ? playlistDuration
+                    : slot.DurationSeconds > 0 ? slot.DurationSeconds : (int)interval.TotalSeconds;
+                int total = CalculateDuration(duration, Math.Max(1, slot.RepeatCount));
+
+                // Thời lượng bản tin không được vượt khung giờ phát.
+                if (total > interval.TotalSeconds)
+                    throw DeviceModuleException.BadRequest("Thời lượng bản tin vượt quá khung giờ phát.");
+
+                schedule.TimeSlots.Add(new BroadcastTimeSlot
+                {
+                    BroadcastScheduleId = schedule.Id,
+                    StartTime = slot.StartTime,
+                    EndTime = slot.EndTime,
+                    DurationSeconds = total
+                });
+            }
+
+            foreach (var deviceId in deviceIds)
+                schedule.BroadcastDevices.Add(new BroadcastDevice { BroadcastScheduleId = schedule.Id, DeviceId = deviceId });
+            return schedule;
+        }
+
+        /// <summary>
+        /// Chế độ "Phát theo thiết bị": thiết bị phải thuộc cùng tổ chức, chưa bị xóa
+        /// và thuộc cơ sở của bản tin hoặc cơ sở con của nó.
+        /// </summary>
+        private async Task<List<Guid>> ValidateRequestedDevicesAsync(Broadcast broadcast, IEnumerable<Guid>? requestedIds)
+        {
+            var requested = (requestedIds ?? []).Where(id => id != Guid.Empty).Distinct().ToList();
+            if (requested.Count == 0)
+                throw DeviceModuleException.BadRequest("Chọn ít nhất một thiết bị phát.");
+
+            var allowedFacilities = await GetAllSubFacilityIdsAsync(broadcast.FacilityId);
+            allowedFacilities.Add(broadcast.FacilityId);
+
+            var valid = await _context.Devices.AsNoTracking()
+                .Where(d => requested.Contains(d.Id) && d.OrganizationId == broadcast.OrganizationId && !d.IsDeleted &&
+                            allowedFacilities.Contains(d.FacilityId))
+                .Select(d => d.Id)
+                .ToListAsync();
+
+            if (valid.Count != requested.Count)
+                throw DeviceModuleException.BadRequest("Có thiết bị không tồn tại hoặc không thuộc phạm vi cơ sở của bản tin.");
+            return requested;
+        }
+
+        private static int CalculateDuration(int duration, int repetitions)
+        {
+            var seconds = (long)duration * repetitions;
+            if (seconds > int.MaxValue)
+                throw DeviceModuleException.BadRequest("Thời lượng bản tin vượt giới hạn.");
+            return (int)seconds;
+        }
+
+        /// <summary>Số lần lặp playlist trong một khung giờ, dùng chung cho mọi nơi tính/hiển thị.</summary>
+        private static int RepeatCountOf(int slotDurationSeconds, int playlistDurationSeconds) =>
+            playlistDurationSeconds > 0 && slotDurationSeconds > 0
+                ? Math.Max(1, (int)Math.Round((double)slotDurationSeconds / playlistDurationSeconds))
+                : 1;
+
+        private static TimeSpan IntervalOf(TimeSpan start, TimeSpan end)
+        {
+            var interval = end - start;
+            return interval <= TimeSpan.Zero ? interval + TimeSpan.FromDays(1) : interval;
+        }
+
+        private static TimeZoneInfo? ResolveRequestedTimeZone(string? timezone)
+        {
+            if (string.IsNullOrWhiteSpace(timezone))
+                return null;
+            if (TimeZoneInfo.TryFindSystemTimeZoneById(timezone.Trim(), out var zone))
+                return zone;
+            throw DeviceModuleException.BadRequest("Múi giờ không hợp lệ. Hãy dùng mã như Asia/Ho_Chi_Minh.");
+        }
+
+        /// <summary>USR-BRD-02: chỉ bản tin ưu tiên được phát qua ngày hoặc qua đêm.</summary>
+        private static void ValidateSchedule(DateTimeOffset start, DateTimeOffset end,
+            IEnumerable<(TimeSpan Start, TimeSpan End)> slots, bool priority, TimeZoneInfo zone,
+            TimeZoneInfo? calendarZone = null)
+        {
+            if (start.Year <= 1 || end.Year >= 9999 || end < start)
+                throw DeviceModuleException.BadRequest("Ngày kết thúc phát phải lớn hơn hoặc bằng ngày bắt đầu.");
+            if (calendarZone is not null && end == start)
+                throw DeviceModuleException.BadRequest("Lịch có múi giờ phải kết thúc sau thời điểm bắt đầu.");
+
+            var localZone = calendarZone ?? zone;
+            if (!priority && TimeZoneInfo.ConvertTime(start, localZone).Date != TimeZoneInfo.ConvertTime(end, localZone).Date)
+                throw DeviceModuleException.BadRequest("Chỉ bản tin ưu tiên được lập lịch qua ngày.");
+
+            var slotList = slots.ToList();
+            if (slotList.Count == 0)
+                throw DeviceModuleException.BadRequest("Mỗi lịch phát phải có ít nhất một khung giờ.");
+
+            foreach (var slot in slotList)
+            {
+                if (slot.Start < TimeSpan.Zero || slot.Start >= TimeSpan.FromDays(1) ||
+                    slot.End < TimeSpan.Zero || slot.End > TimeSpan.FromDays(1) || slot.Start == slot.End)
+                    throw DeviceModuleException.BadRequest("Khung giờ phát không hợp lệ.");
+                if (!priority && calendarZone is null && slot.End <= slot.Start)
+                    throw DeviceModuleException.BadRequest("Chỉ bản tin ưu tiên được phát qua đêm.");
+                if (calendarZone is not null)
+                {
+                    var slotStart = UtcDayStart(start).Add(slot.Start);
+                    if (slotStart < start)
+                        slotStart = slotStart.AddDays(1);
+                    if (slotStart.Add(IntervalOf(slot.Start, slot.End)) > end)
+                        throw DeviceModuleException.BadRequest("Khung giờ phát UTC phải nằm trong khoảng bắt đầu và kết thúc của lịch.");
+                }
+            }
+        }
+
+        private static bool IsExpired(DateTimeOffset endDate, TimeZoneInfo zone) =>
+            TimeZoneInfo.ConvertTime(endDate, zone).Date < TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, zone).Date;
+
+        private static void RemoveSchedule(BroadcastSchedule schedule)
+        {
+            schedule.IsDeleted = true;
+            schedule.UpdatedAt = DateTimeOffset.UtcNow;
+            RemoveScheduleItems(schedule);
+        }
+
+        private static void RemoveScheduleItems(BroadcastSchedule schedule)
+        {
+            foreach (var slot in schedule.TimeSlots.Where(slot => !slot.IsDeleted))
+            {
+                slot.IsDeleted = true;
+                slot.UpdatedAt = DateTimeOffset.UtcNow;
+            }
+            foreach (var device in schedule.BroadcastDevices.Where(device => !device.IsDeleted))
+            {
+                device.IsDeleted = true;
+                device.UpdatedAt = DateTimeOffset.UtcNow;
+            }
+        }
+
+        // ---------------------------------------------------------
+        // Kiểm tra chồng lấn giữa các lịch trong cùng một bản tin
+        // ---------------------------------------------------------
+        private static void EnsureNoInternalOverlap(IReadOnlyList<BroadcastSchedule> schedules)
+        {
+            if (schedules.Count < 2)
+                return;
+
+            for (int i = 0; i < schedules.Count; i++)
+            {
+                for (int j = i + 1; j < schedules.Count; j++)
+                {
+                    var devicesA = schedules[i].BroadcastDevices.Where(d => !d.IsDeleted).Select(d => d.DeviceId).ToHashSet();
+                    var devicesB = schedules[j].BroadcastDevices.Where(d => !d.IsDeleted).Select(d => d.DeviceId).ToHashSet();
+                    if (devicesA.Count > 0 && devicesB.Count > 0 && !devicesA.Overlaps(devicesB))
+                        continue;
+
+                    if (SchedulesOverlap(schedules[i], schedules[j]))
+                        throw DeviceModuleException.BadRequest("Các lịch phát trong cùng một bản tin không được trùng nhau.");
+                }
+            }
+        }
+
+        private static bool SchedulesOverlap(BroadcastSchedule a, BroadcastSchedule b)
+        {
+            // Giới hạn ngày theo UTC, có phần đệm cho lịch cũ khác múi giờ và khung qua đêm.
+            var from = (a.StartDate > b.StartDate ? a.StartDate : b.StartDate).ToUniversalTime().AddDays(-2);
+            var through = (a.EndDate < b.EndDate ? a.EndDate : b.EndDate).ToUniversalTime().AddDays(2);
+            if (from > through)
+                return false;
+
+            var windowsA = WindowsOf(a, from, through);
+            var windowsB = WindowsOf(b, from, through);
+
+            int left = 0, right = 0;
+            while (left < windowsA.Length && right < windowsB.Length)
+            {
+                var x = windowsA[left];
+                var y = windowsB[right];
+                var overlapStart = x.Start > y.Start ? x.Start : y.Start;
+                var overlapEnd = x.End < y.End ? x.End : y.End;
+                if (overlapStart < overlapEnd)
+                    return true;
+
+                if (x.End <= y.End) left++; else right++;
+            }
+            return false;
+        }
+
+        private static BroadcastTiming.Window[] WindowsOf(BroadcastSchedule schedule, DateTimeOffset from, DateTimeOffset through)
+        {
+            var zone = BroadcastTiming.ResolveScheduleTimeZone(schedule.LegacyTimeZoneId);
+            var fromDay = TimeZoneInfo.ConvertTime(from, zone).Date;
+            var throughDay = TimeZoneInfo.ConvertTime(through, zone).Date;
+            var slots = schedule.TimeSlots.Where(t => !t.IsDeleted)
+                .Select(t => new BroadcastTiming.Slot(null, t.StartTime, t.EndTime)).ToArray();
+            return BroadcastTiming.GetWindows(schedule.StartDate, schedule.EndDate, schedule.RepeatType, schedule.RepeatDays,
+                slots, zone, fromDay, throughDay, BroadcastTiming.ResolveCalendarTimeZone(schedule.TimeZoneId))
+                .OrderBy(w => w.Start).ToArray();
+        }
+
+        // ---------------------------------------------------------
+        // Quy tắc ghi đè thống nhất (dùng ở cả lúc tạo/sửa lịch và lúc duyệt)
+        //  - Bản tin ưu tiên: tự động được đè bản tin thường; KHÔNG được đè bản tin ưu tiên khác
+        //    và KHÔNG được đè bản tin của cơ sở cha.
+        //  - Bản tin thường: cần cờ Overwrite và chỉ khi cơ sở cha đè bản tin của các cơ sở con.
+        // ---------------------------------------------------------
+        private async Task<bool> CanOverrideAsync(Broadcast broadcast, bool priority, bool overwriteRequested, List<Guid> conflictingBroadcastIds)
+        {
+            if (conflictingBroadcastIds.Count == 0)
+                return true;
+
+            if (!priority)
+                return overwriteRequested && await IsParentOverridingChildBroadcastsAsync(broadcast.FacilityId, conflictingBroadcastIds);
+
+            var others = await _context.Broadcasts.AsNoTracking()
+                .Where(b => conflictingBroadcastIds.Contains(b.Id) && !b.IsDeleted)
+                .Select(b => new { b.FacilityId, b.Priority, b.BroadcastType })
+                .ToListAsync();
+            var ancestors = await GetAncestorFacilityIdsAsync(broadcast.FacilityId);
+
+            return others.All(o =>
+                !(o.Priority == 1 || o.BroadcastType == "Ưu tiên" || o.BroadcastType == "Khẩn cấp") &&
+                !ancestors.Contains(o.FacilityId));
+        }
+
+        /// <summary>
+        /// Kiểm tra xem cơ sở cha có đang ghi đè lên các bản tin của cơ sở con hay không
+        /// </summary>
+        private async Task<bool> IsParentOverridingChildBroadcastsAsync(Guid parentFacilityId, List<Guid> conflictingBroadcastIds)
+        {
+            if (!conflictingBroadcastIds.Any()) return false;
+
+            var subFacilityIds = await GetAllSubFacilityIdsAsync(parentFacilityId);
+            if (!subFacilityIds.Any()) return false;
+
+            var conflictingFacilityIds = await _context.Broadcasts
+                .AsNoTracking()
+                .Where(b => conflictingBroadcastIds.Contains(b.Id) && !b.IsDeleted)
+                .Select(b => b.FacilityId)
+                .Distinct()
+                .ToListAsync();
+
+            // Nếu tất cả các bản tin bị đè đều thuộc các cơ sở con trực thuộc/gián tiếp của parentFacilityId
+            return conflictingFacilityIds.All(fid => subFacilityIds.Contains(fid));
+        }
+
+        private sealed record BroadcastContent(string Type, Guid? MediaId, Guid? PlaylistId, Guid? TemplateId, int PlaylistDuration);
+
+        private async Task<BroadcastContent> ResolveContentAsync(string type, Guid? mediaId, Guid? playlistId, Guid? templateId,
+            Guid organizationId, Guid facilityId)
+        {
+            switch (type.Trim().ToUpperInvariant())
+            {
+                case "FILE":
+                case "MEDIA":
+                case "URL":
+                case "STREAM":
+                case "FM":
+                    var mediaExists = await _context.Media.AnyAsync(media =>
+                        media.Id == mediaId && media.OrganizationId == organizationId && !media.IsDeleted &&
+                        (media.FacilityId == facilityId || _context.SharedMedia.Any(shared =>
+                            shared.MediaId == media.Id && shared.ToFacilityId == facilityId && !shared.IsDeleted &&
+                            shared.Status == "Đã tiếp nhận")));
+                    if (!mediaExists)
+                        throw DeviceModuleException.BadRequest("Nguồn tin không tồn tại hoặc không thuộc phạm vi cơ sở.");
+                    return new BroadcastContent("File", mediaId, null, null, 0);
+                case "PLAYLIST":
+                    var playlist = await _context.Playlists.AsNoTracking().FirstOrDefaultAsync(item =>
+                        item.Id == playlistId && item.OrganizationId == organizationId && item.FacilityId == facilityId && !item.IsDeleted);
+                    if (playlist is null)
+                        throw DeviceModuleException.BadRequest("Playlist không tồn tại hoặc không thuộc cơ sở.");
+                    // Không chấp nhận playlist rỗng.
+                    if (playlist.TotalDurationSeconds <= 0)
+                        throw DeviceModuleException.BadRequest("Playlist chưa có nội dung (thời lượng bằng 0).");
+                    return new BroadcastContent("Playlist", null, playlist.Id, null, playlist.TotalDurationSeconds);
+                case "TEMPLATE":
+                    var template = await _context.Templates.AsNoTracking().FirstOrDefaultAsync(item =>
+                        item.Id == templateId && item.OrganizationId == organizationId && item.FacilityId == facilityId &&
+                        !item.IsDeleted && item.IsActive);
+                    if (template is null || !await _context.TemplateZones.AnyAsync(zone =>
+                        zone.TemplateId == template.Id && !zone.IsDeleted && zone.MediaId != null))
+                        throw DeviceModuleException.BadRequest("Bản mẫu phải thuộc cơ sở, đang hoạt động và có nguồn tin trong ít nhất một vùng.");
+                    return new BroadcastContent("Template", null, null, template.Id, 0);
+                default:
+                    throw DeviceModuleException.BadRequest("Loại nguồn bản tin không hợp lệ.");
+            }
+        }
+
+        private async Task<int> GetPlaylistDurationAsync(Guid? playlistId) => !playlistId.HasValue ? 0 :
+            await _context.Playlists.AsNoTracking().Where(playlist => playlist.Id == playlistId && !playlist.IsDeleted)
+                .Select(playlist => playlist.TotalDurationSeconds).SingleOrDefaultAsync();
+
+        private static void ValidatePlayMode(string? playMode)
+        {
+            if (playMode != "Phát theo lịch")
+                throw DeviceModuleException.BadRequest("Bản tin chỉ hỗ trợ chế độ Phát theo lịch.");
+        }
+
+        private static string? CleanDescription(string? description) => description?.Trim();
+
+        private async Task RefreshPlaybackAsync()
+        {
+            if (_scheduler is null)
+                return;
+
+            try
+            {
+                await _scheduler.CheckAndDispatchActiveBroadcastsAsync();
+            }
+            catch (Exception error)
+            {
+                _logger?.LogWarning(error, "Không thể đồng bộ phát sóng ngay. Tác vụ lập lịch sẽ thử lại.");
+            }
+        }
+
+        internal static bool IsPriority(Broadcast broadcast) =>
+            broadcast.Priority == 1 || broadcast.BroadcastType is "Ưu tiên" or "Khẩn cấp";
+
+        private static bool CanDeleteStatus(string status) =>
+            status is "Chờ duyệt" or "Từ chối duyệt" or "Đã hủy";
+
+        // =========================================================
+        // CÁC HÀM DÙNG CHUNG: TRUY VẤN, PHÂN QUYỀN, CỜ HÀNH ĐỘNG
+        // =========================================================
+
+        private IQueryable<Broadcast> BroadcastsWithSchedules() => _context.Broadcasts
+            .Include(b => b.Schedules.Where(s => !s.IsDeleted)).ThenInclude(s => s.TimeSlots.Where(t => !t.IsDeleted))
+            .Include(b => b.Schedules.Where(s => !s.IsDeleted)).ThenInclude(s => s.BroadcastDevices.Where(d => !d.IsDeleted));
+
+        /// <summary>
+        /// Chạy thao tác đổi trạng thái trong transaction Serializable, xóa ChangeTracker ở đầu mỗi lần thử
+        /// (tránh entity "bẩn" khi retry) và đổi lỗi đồng thời thành Conflict thay vì 500.
+        /// </summary>
+        private async Task<T> RunSerializableAsync<T>(Func<Task<T>> work)
+        {
+            var strategy = _context.Database.CreateExecutionStrategy();
+            T result = default!;
+            await strategy.ExecuteAsync(async () =>
+            {
+                _context.ChangeTracker.Clear();
+                await using var transaction = _context.Database.IsRelational()
+                    ? await _context.Database.BeginTransactionAsync(IsolationLevel.Serializable)
+                    : null;
+                try
+                {
+                    result = await work();
+                    if (transaction is not null)
+                        await transaction.CommitAsync();
+                }
+                catch (DbUpdateConcurrencyException)
+                {
+                    throw DeviceModuleException.Conflict("Bản tin vừa được thay đổi. Hãy kiểm tra lại trạng thái và thử lại.");
+                }
+                catch (Exception error) when (IsSerializationFailure(error))
+                {
+                    throw DeviceModuleException.Conflict("Lịch phát vừa thay đổi. Hãy kiểm tra lại và thử lại.");
+                }
+            });
+            return result;
+        }
+
+        private static bool IsSerializationFailure(Exception error) =>
+            error is PostgresException { SqlState: PostgresErrorCodes.SerializationFailure } ||
+            error.InnerException is PostgresException { SqlState: PostgresErrorCodes.SerializationFailure };
+
+        private static bool IsCurrentFacility(Guid? requestingFacilityId, Guid broadcastFacilityId) =>
+            !requestingFacilityId.HasValue || requestingFacilityId.Value == Guid.Empty || requestingFacilityId.Value == broadcastFacilityId;
+
+        /// <summary>Cho phép xem: cùng cơ sở, cơ sở cha (chỉ xem), hoặc cơ sở con.</summary>
+        private async Task<(bool Allowed, bool IsFromParent)> ResolveFacilityAccessAsync(Guid? requestingFacilityId, Guid broadcastFacilityId)
+        {
+            if (IsCurrentFacility(requestingFacilityId, broadcastFacilityId))
+                return (true, false);
+
+            var ancestors = await GetAncestorFacilityIdsAsync(requestingFacilityId!.Value);
+            if (ancestors.Contains(broadcastFacilityId))
+                return (true, true);
+
+            var descendants = await GetAllSubFacilityIdsAsync(requestingFacilityId.Value);
+            return (descendants.Contains(broadcastFacilityId), false);
+        }
+
+        private readonly record struct ActionFlags(
+            bool CanEdit, bool CanDelete, bool CanApprove, bool CanReject, bool CanCancel, bool CanPause, bool CanResume);
+
+        private static ActionFlags GetActionFlags(string status, bool priority, bool allowed) => new(
+            CanEdit: allowed && status == "Chờ duyệt",
+            CanDelete: allowed && CanDeleteStatus(status),
+            CanApprove: allowed && status == "Chờ duyệt",
+            CanReject: allowed && status == "Chờ duyệt",
+            CanCancel: allowed && Broadcast.ApprovedStatuses.Contains(status), // cùng điều kiện với CancelAsync
+            CanPause: allowed && status == "Đang phát" && !priority,
+            CanResume: allowed && status == "Tạm ngưng" && !priority);
+
+        private static int NormalizePageIndex(int pageIndex) => pageIndex < 1 ? 1 : pageIndex;
+        private static int NormalizePageSize(int pageSize) => pageSize < 1 ? 10 : Math.Min(pageSize, MaxPageSize);
+
+        // 24:00 không bị hiển thị thành 00:00:00.
+        private static string FormatTime(TimeSpan time) =>
+            time >= TimeSpan.FromDays(1) ? "24:00:00" : time.ToString(@"hh\:mm\:ss");
+
+        private static DateTimeOffset UtcDayStart(DateTimeOffset value) => new(value.UtcDateTime.Date, TimeSpan.Zero);
+
+        /// <summary>
+        /// Lọc + phân trang + dựng DTO danh sách, dùng chung cho GetListAsync và GetSubFacilityBroadcastsAsync.
+        /// readOnlyView = true: chế độ xem cơ sở con (mọi cờ hành động = false).
+        /// </summary>
+        private async Task<ApiResponse<PagedResult<BroadcastListResponseDto>>> ListCoreAsync(
+            IQueryable<Broadcast> query,
+            string? status,
+            string? broadcastType,
+            string? search,
+            Guid? deviceId,
+            DateTimeOffset? startDateFrom,
+            DateTimeOffset? startDateTo,
+            string? broadcastForm,
+            int pageIndex,
+            int pageSize,
+            Guid? requestingFacilityId,
+            bool readOnlyView)
+        {
+            pageIndex = NormalizePageIndex(pageIndex);
+            pageSize = NormalizePageSize(pageSize);
 
             if (!string.IsNullOrWhiteSpace(status) && status.Trim() != "Tất cả")
             {
-                query = query.Where(b => b.Status == status.Trim());
+                var statusTrim = status.Trim();
+                query = query.Where(b => b.Status == statusTrim);
             }
 
             if (!string.IsNullOrWhiteSpace(broadcastType) && broadcastType.Trim() != "Tất cả")
@@ -105,28 +1503,18 @@ namespace MTC_System.Services
 
             if (startDateFrom.HasValue)
             {
-                var fromDate = new DateTimeOffset(startDateFrom.Value.UtcDateTime.Date, TimeSpan.Zero);
+                var fromDate = UtcDayStart(startDateFrom.Value);
                 query = query.Where(b => b.Schedules.Any(s => !s.IsDeleted && s.StartDate >= fromDate));
             }
 
             if (startDateTo.HasValue)
             {
-                var toDate = new DateTimeOffset(startDateTo.Value.UtcDateTime.Date.AddDays(1), TimeSpan.Zero);
+                var toDate = UtcDayStart(startDateTo.Value).AddDays(1);
                 query = query.Where(b => b.Schedules.Any(s => !s.IsDeleted && s.StartDate < toDate));
             }
 
-            if (!string.IsNullOrWhiteSpace(broadcastForm) && broadcastForm.Trim() != "Tất cả")
-            {
-                var formTrim = broadcastForm.Trim();
-                if (formTrim.Equals("Bản tin nhanh", StringComparison.OrdinalIgnoreCase))
-                {
-                    query = query.Where(b => b.Description != null && b.Description.Contains(TAG_PLAY_MODE_IMMEDIATE));
-                }
-                else if (formTrim.Equals("Bản tin tiêu chuẩn", StringComparison.OrdinalIgnoreCase))
-                {
-                    query = query.Where(b => b.Description == null || !b.Description.Contains(TAG_PLAY_MODE_IMMEDIATE));
-                }
-            }
+            if (string.Equals(broadcastForm?.Trim(), "Bản tin nhanh", StringComparison.OrdinalIgnoreCase))
+                query = query.Where(b => false);
 
             if (!string.IsNullOrWhiteSpace(search))
             {
@@ -166,6 +1554,7 @@ namespace MTC_System.Services
                         {
                             s.StartDate,
                             s.EndDate,
+                            s.LegacyTimeZoneId,
                             TimeSlots = s.TimeSlots
                                 .Where(ts => !ts.IsDeleted)
                                 .OrderBy(ts => ts.StartTime)
@@ -184,72 +1573,40 @@ namespace MTC_System.Services
             var facilityMap = await _context.Facilities
                 .AsNoTracking()
                 .Where(f => facilityIds.Contains(f.Id))
-                .ToDictionaryAsync(f => f.Id, f => (f.FacilityName, f.ParentId));
+                .ToDictionaryAsync(f => f.Id, f => f.FacilityName);
 
-            var creatorIds = broadcasts
-                .Where(b => b.CreatedBy.HasValue)
-                .Select(b => b.CreatedBy!.Value)
-                .Distinct()
-                .ToList();
-
-            var userMap = new Dictionary<Guid, string>();
-            if (creatorIds.Any())
-            {
-                userMap = await _context.Users
-                    .AsNoTracking()
-                    .Where(u => creatorIds.Contains(u.Id))
-                    .ToDictionaryAsync(u => u.Id, u => u.FullName);
-            }
+            var creatorNames = await GetCreatorNamesAsync(broadcasts.Select(b => b.CreatedBy));
 
             var ancestorFacilityIds = new HashSet<Guid>();
-            if (requestingFacilityId.HasValue && requestingFacilityId.Value != Guid.Empty)
-            {
+            if (!readOnlyView && requestingFacilityId.HasValue && requestingFacilityId.Value != Guid.Empty)
                 ancestorFacilityIds = await GetAncestorFacilityIdsAsync(requestingFacilityId.Value);
-            }
 
             var items = broadcasts.Select(b =>
             {
-                bool isFromParent = requestingFacilityId.HasValue &&
+                bool isFromParent = !readOnlyView &&
+                                    requestingFacilityId.HasValue &&
                                     requestingFacilityId.Value != Guid.Empty &&
                                     b.FacilityId != requestingFacilityId.Value &&
                                     ancestorFacilityIds.Contains(b.FacilityId);
 
-                bool isCurrentFacility = !requestingFacilityId.HasValue || requestingFacilityId.Value == b.FacilityId;
+                bool isCurrentFacility = IsCurrentFacility(requestingFacilityId, b.FacilityId);
                 bool isPriority = b.Priority == 1 || b.BroadcastType == "Ưu tiên" || b.BroadcastType == "Khẩn cấp";
 
                 // USR-BRD-01: Bản tin do cơ sở cha tạo chỉ cho cơ sở con xem chi tiết, không sửa
-                bool canEdit = isCurrentFacility && !isFromParent && b.Status == "Chờ duyệt";
-                bool canDelete = isCurrentFacility && !isFromParent && (b.Status == "Chờ duyệt" || b.Status == "Từ chối duyệt" || b.Status == "Đã hủy");
-                bool canApprove = !isFromParent && b.Status == "Chờ duyệt";
-                bool canReject = !isFromParent && b.Status == "Chờ duyệt";
-                bool canCancel = isCurrentFacility && !isFromParent && (b.Status == "Chưa phát" || b.Status == "Sắp tới lịch" || b.Status == "Đang phát" || b.Status == "Chờ phát" || b.Status == "Tạm ngưng" || b.Status == "Đã duyệt");
-                bool canPause = isCurrentFacility && !isFromParent && b.Status == "Đang phát" && !isPriority;
-                bool canResume = isCurrentFacility && !isFromParent && b.Status == "Tạm ngưng" && !isPriority;
+                var flags = GetActionFlags(b.Status, isPriority, !readOnlyView && isCurrentFacility && !isFromParent);
 
-                facilityMap.TryGetValue(b.FacilityId, out var fInfo);
-
-                var isImmediate = (b.Description != null && b.Description.Contains(TAG_PLAY_MODE_IMMEDIATE));
-                var playMode = isImmediate ? PLAY_MODE_IMMEDIATE : PLAY_MODE_SCHEDULED;
-                var broadcastForm = isImmediate ? "Bản tin nhanh" : "Bản tin tiêu chuẩn";
-                var broadcastTypeDisplay = isPriority ? "Tin ưu tiên" : "Tin thường";
-
-                var cleanDesc = b.Description?.Replace(TAG_PLAY_MODE_IMMEDIATE, "").Trim();
+                facilityMap.TryGetValue(b.FacilityId, out var facilityName);
 
                 string broadcastDates = "-";
                 string broadcastTimes = "-";
+                var zone = BroadcastTiming.ResolveScheduleTimeZone(b.FirstSchedule?.LegacyTimeZoneId);
                 if (b.FirstSchedule != null)
                 {
-                    broadcastDates = $"{b.FirstSchedule.StartDate:dd/MM/yyyy} - {b.FirstSchedule.EndDate:dd/MM/yyyy}";
-                    if (b.FirstSchedule.TimeSlots != null && b.FirstSchedule.TimeSlots.Any())
-                    {
-                        broadcastTimes = string.Join(", ", b.FirstSchedule.TimeSlots.Select(ts => $"{ts.StartTime:hh\\:mm\\:ss} - {ts.EndTime:hh\\:mm\\:ss}"));
-                    }
-                }
-
-                string createdByName = "Nguyễn Văn A";
-                if (b.CreatedBy.HasValue && userMap.TryGetValue(b.CreatedBy.Value, out var uName) && !string.IsNullOrWhiteSpace(uName))
-                {
-                    createdByName = uName;
+                    var localStart = TimeZoneInfo.ConvertTime(b.FirstSchedule.StartDate, zone);
+                    var localEnd = TimeZoneInfo.ConvertTime(b.FirstSchedule.EndDate, zone);
+                    broadcastDates = $"{localStart:dd/MM/yyyy} - {localEnd:dd/MM/yyyy}";
+                    if (b.FirstSchedule.TimeSlots.Any())
+                        broadcastTimes = string.Join(", ", b.FirstSchedule.TimeSlots.Select(ts => $"{FormatTime(ts.StartTime)} - {FormatTime(ts.EndTime)}"));
                 }
 
                 return new BroadcastListResponseDto
@@ -257,32 +1614,31 @@ namespace MTC_System.Services
                     Id = b.Id,
                     BroadcastCode = b.BroadcastCode,
                     BroadcastName = b.BroadcastName,
-                    Description = cleanDesc,
+                    Description = CleanDescription(b.Description),
                     BroadcastType = b.BroadcastType,
                     Priority = b.Priority,
                     Status = b.Status,
-                    PlayMode = playMode,
                     ContentType = b.ContentType,
                     OrganizationId = b.OrganizationId,
                     FacilityId = b.FacilityId,
-                    FacilityName = fInfo.FacilityName,
+                    FacilityName = facilityName,
                     ApprovedAt = b.ApprovedAt,
                     ApprovedBy = b.ApprovedBy,
                     CreatedBy = b.CreatedBy,
-                    CreatedByName = createdByName,
+                    CreatedByName = b.CreatedBy is Guid creatorId ? creatorNames.GetValueOrDefault(creatorId) : null,
                     CreatedAt = b.CreatedAt,
                     TotalSchedules = b.TotalSchedules,
-                    BroadcastForm = broadcastForm,
-                    BroadcastTypeDisplay = broadcastTypeDisplay,
+                    BroadcastTypeDisplay = isPriority ? "Tin ưu tiên" : "Tin thường",
                     BroadcastDates = broadcastDates,
                     BroadcastTimes = broadcastTimes,
-                    CanEdit = canEdit,
-                    CanDelete = canDelete,
-                    CanApprove = canApprove,
-                    CanReject = canReject,
-                    CanCancel = canCancel,
-                    CanPause = canPause,
-                    CanResume = canResume,
+                    BroadcastTimezone = zone.Id,
+                    CanEdit = flags.CanEdit,
+                    CanDelete = flags.CanDelete,
+                    CanApprove = flags.CanApprove,
+                    CanReject = flags.CanReject,
+                    CanCancel = flags.CanCancel,
+                    CanPause = flags.CanPause,
+                    CanResume = flags.CanResume,
                     IsFromParent = isFromParent
                 };
             }).ToList();
@@ -291,2106 +1647,209 @@ namespace MTC_System.Services
             return ApiResponse<PagedResult<BroadcastListResponseDto>>.Ok(pagedResult);
         }
 
-        // =========================================================
-        // USR-BRD-03: XEM THÔNG TIN BẢN TIN CHI TIẾT
-        // =========================================================
-        public async Task<ApiResponse<BroadcastDetailResponseDto>> GetByIdAsync(Guid id, Guid? requestingFacilityId = null)
+        private Task<List<Guid>> GetFacilityDevicesAsync(Guid facilityId, Guid organizationId) =>
+            _context.Devices.AsNoTracking()
+                .Where(device => device.FacilityId == facilityId && device.OrganizationId == organizationId && !device.IsDeleted)
+                .Select(device => device.Id).ToListAsync();
+
+        private async Task<List<string>> GetRoleCodesAsync(Guid userId, Guid? userOrganizationId) =>
+            await (
+                from assignment in _context.UserRoles.AsNoTracking()
+                join role in _context.Roles.AsNoTracking() on assignment.RoleId equals role.Id
+                where assignment.UserId == userId && !assignment.IsDeleted && !role.IsDeleted &&
+                      (role.OrganizationId == null || role.OrganizationId == userOrganizationId)
+                select role.RoleCode).ToListAsync();
+
+        private async Task<string> RequireCreatorAsync(Guid creatorId, Guid organizationId, Guid facilityId)
         {
-            var broadcast = await _context.Broadcasts
-                .AsNoTracking()
-                .Include(b => b.Schedules.Where(s => !s.IsDeleted))
-                    .ThenInclude(s => s.TimeSlots.Where(t => !t.IsDeleted))
-                .Include(b => b.Schedules.Where(s => !s.IsDeleted))
-                    .ThenInclude(s => s.BroadcastDevices.Where(bd => !bd.IsDeleted))
-                .FirstOrDefaultAsync(b => b.Id == id && !b.IsDeleted);
+            if (creatorId == Guid.Empty)
+                throw DeviceModuleException.Unauthorized("Không xác định được tài khoản tạo bản tin.");
 
-            if (broadcast == null)
+            var creator = await _context.Users.AsNoTracking()
+                .Where(user => user.Id == creatorId && user.IsActive && !user.IsDeleted)
+                .Select(user => new { user.OrganizationId, user.FacilityId, user.FullName })
+                .SingleOrDefaultAsync()
+                ?? throw DeviceModuleException.Forbidden("Tài khoản tạo bản tin không tồn tại hoặc đã ngừng hoạt động.");
+
+            var roles = await GetRoleCodesAsync(creatorId, creator.OrganizationId);
+
+            bool isAdministrator = roles.Contains("ADMINISTRATOR", StringComparer.OrdinalIgnoreCase);
+            bool canCreate = isAdministrator || roles.Contains("CREATOR", StringComparer.OrdinalIgnoreCase);
+            bool isSystemAdministrator = isAdministrator && creator.OrganizationId == null && creator.FacilityId == null;
+            if (!canCreate || (!isSystemAdministrator && creator.OrganizationId != organizationId) ||
+                (creator.FacilityId.HasValue && creator.FacilityId != facilityId))
+                throw DeviceModuleException.Forbidden("Tài khoản không có quyền tạo bản tin tại cơ sở này.");
+
+            return NormalizeCreatorName(creator.FullName)
+                ?? throw DeviceModuleException.BadRequest("Tài khoản phải có họ tên để tạo bản tin.");
+        }
+
+        /// <summary>Xác thực người duyệt/từ chối: có vai trò Approver hoặc Administrator, đúng tổ chức và cơ sở.</summary>
+        private async Task RequireApproverAsync(Guid? approverId, Broadcast broadcast, bool forbidSelf)
+        {
+            if (!approverId.HasValue || approverId.Value == Guid.Empty)
+                throw DeviceModuleException.Unauthorized("Không xác định được người duyệt bản tin.");
+
+            var user = await _context.Users.AsNoTracking()
+                .Where(u => u.Id == approverId.Value && u.IsActive && !u.IsDeleted)
+                .Select(u => new { u.OrganizationId, u.FacilityId })
+                .SingleOrDefaultAsync()
+                ?? throw DeviceModuleException.Forbidden("Tài khoản duyệt không tồn tại hoặc đã ngừng hoạt động.");
+
+            var roles = await GetRoleCodesAsync(approverId.Value, user.OrganizationId);
+            bool isAdministrator = roles.Contains("ADMINISTRATOR", StringComparer.OrdinalIgnoreCase);
+            bool canApprove = isAdministrator || roles.Contains("APPROVER", StringComparer.OrdinalIgnoreCase);
+            bool isSystemAdministrator = isAdministrator && user.OrganizationId == null && user.FacilityId == null;
+
+            if (!canApprove || (!isSystemAdministrator && user.OrganizationId != broadcast.OrganizationId) ||
+                (user.FacilityId.HasValue && user.FacilityId != broadcast.FacilityId))
+                throw DeviceModuleException.Forbidden("Tài khoản không có quyền duyệt bản tin này.");
+
+            if (forbidSelf && !AllowSelfApproval && broadcast.CreatedBy == approverId)
+                throw DeviceModuleException.Forbidden("Người tạo bản tin không được tự duyệt bản tin của mình.");
+        }
+
+        private async Task<Dictionary<Guid, string?>> GetCreatorNamesAsync(IEnumerable<Guid?> creatorIds)
+        {
+            var ids = creatorIds.Where(id => id.HasValue).Select(id => id.GetValueOrDefault()).Distinct().ToArray();
+            if (ids.Length == 0)
+                return [];
+
+            return await _context.Users.AsNoTracking()
+                .Where(user => ids.Contains(user.Id))
+                .ToDictionaryAsync(user => user.Id, user => NormalizeCreatorName(user.FullName));
+        }
+
+        private static string? NormalizeCreatorName(string? name) =>
+            string.IsNullOrWhiteSpace(name) ? null : name.Trim();
+
+        private static string AuditData(Broadcast broadcast, string? creatorName = null, string? note = null) => JsonSerializer.Serialize(new
+        {
+            broadcast.BroadcastCode,
+            broadcast.BroadcastName,
+            broadcast.BroadcastType,
+            broadcast.Status,
+            broadcast.ContentType,
+            broadcast.MediaId,
+            broadcast.PlaylistId,
+            broadcast.TemplateId,
+            broadcast.Description,
+            broadcast.RejectionReason,
+            broadcast.ApprovedAt,
+            broadcast.CreatedBy,
+            CreatedByName = creatorName,
+            Note = note,
+            schedules = broadcast.Schedules.Where(schedule => !schedule.IsDeleted).Select(ScheduleAuditData)
+        });
+
+        private static object ScheduleAuditData(BroadcastSchedule schedule) => new
+        {
+            schedule.Id,
+            schedule.StartDate,
+            schedule.EndDate,
+            schedule.LegacyTimeZoneId,
+            schedule.TimeZoneId,
+            schedule.RepeatType,
+            schedule.RepeatDays,
+            slots = schedule.TimeSlots.Where(slot => !slot.IsDeleted)
+                .Select(slot => new { slot.StartTime, slot.EndTime, slot.DurationSeconds }),
+            devices = schedule.BroadcastDevices.Where(device => !device.IsDeleted).Select(device => device.DeviceId)
+        };
+
+        private void AddAudit(Broadcast broadcast, string action, Guid? actorId, string? before = null, string? after = null)
+        {
+            _context.AuditLogs.Add(new AuditLog
             {
-                return ApiResponse<BroadcastDetailResponseDto>.Fail("Không tìm thấy bản tin!");
-            }
-
-            var facility = await _context.Facilities.AsNoTracking().FirstOrDefaultAsync(f => f.Id == broadcast.FacilityId);
-            string? mediaName = null;
-            if (broadcast.MediaId.HasValue)
-            {
-                var media = await _context.Media.AsNoTracking().FirstOrDefaultAsync(m => m.Id == broadcast.MediaId.Value);
-                mediaName = media?.MediaName;
-            }
-
-            string? playlistName = null;
-            int playlistDuration = 0;
-            if (broadcast.PlaylistId.HasValue)
-            {
-                var pl = await _context.Playlists.AsNoTracking().FirstOrDefaultAsync(p => p.Id == broadcast.PlaylistId.Value);
-                playlistName = pl?.PlaylistName;
-                playlistDuration = pl?.TotalDurationSeconds ?? 0;
-            }
-
-            var allDeviceIds = broadcast.Schedules
-                .SelectMany(s => s.BroadcastDevices)
-                .Select(bd => bd.DeviceId)
-                .Distinct()
-                .ToList();
-
-            var devicesMap = await _context.Devices
-                .AsNoTracking()
-                .Where(d => allDeviceIds.Contains(d.Id))
-                .ToDictionaryAsync(d => d.Id, d => (d.DeviceName, d.DeviceCode));
-
-            bool isFromParent = false;
-            if (requestingFacilityId.HasValue && requestingFacilityId.Value != Guid.Empty && requestingFacilityId.Value != broadcast.FacilityId)
-            {
-                var ancestors = await GetAncestorFacilityIdsAsync(requestingFacilityId.Value);
-                if (ancestors.Contains(broadcast.FacilityId))
-                {
-                    isFromParent = true;
-                }
-            }
-
-            bool isCurrentFacility = !requestingFacilityId.HasValue || requestingFacilityId.Value == broadcast.FacilityId;
-            bool isPriority = broadcast.Priority == 1 || broadcast.BroadcastType == "Ưu tiên" || broadcast.BroadcastType == "Khẩn cấp";
-
-            var playMode = (broadcast.Description != null && broadcast.Description.Contains(TAG_PLAY_MODE_IMMEDIATE))
-                ? PLAY_MODE_IMMEDIATE
-                : PLAY_MODE_SCHEDULED;
-            var cleanDesc = broadcast.Description?.Replace(TAG_PLAY_MODE_IMMEDIATE, "").Trim();
-
-            bool isDurationLocked = broadcast.ContentType == "Playlist";
-
-            var dto = new BroadcastDetailResponseDto
-            {
-                Id = broadcast.Id,
-                BroadcastCode = broadcast.BroadcastCode,
-                BroadcastName = broadcast.BroadcastName,
-                Description = cleanDesc,
-                BroadcastType = broadcast.BroadcastType,
-                Priority = broadcast.Priority,
-                Status = broadcast.Status,
-                PlayMode = playMode,
-                IsDurationLocked = isDurationLocked,
-                RejectionReason = broadcast.RejectionReason,
-                ContentType = broadcast.ContentType,
-                MediaId = broadcast.MediaId,
-                MediaName = mediaName,
-                PlaylistId = broadcast.PlaylistId,
-                PlaylistName = playlistName,
                 OrganizationId = broadcast.OrganizationId,
                 FacilityId = broadcast.FacilityId,
-                FacilityName = facility?.FacilityName,
-                ApprovedAt = broadcast.ApprovedAt,
-                ApprovedBy = broadcast.ApprovedBy,
-                CreatedAt = broadcast.CreatedAt,
-                UpdatedAt = broadcast.UpdatedAt,
-                CanEdit = isCurrentFacility && !isFromParent && broadcast.Status == "Chờ duyệt",
-                CanDelete = isCurrentFacility && !isFromParent && (broadcast.Status == "Chờ duyệt" || broadcast.Status == "Từ chối duyệt" || broadcast.Status == "Đã hủy"),
-                CanApprove = !isFromParent && broadcast.Status == "Chờ duyệt",
-                CanReject = !isFromParent && broadcast.Status == "Chờ duyệt",
-                CanCancel = isCurrentFacility && !isFromParent && (broadcast.Status == "Chưa phát" || broadcast.Status == "Sắp tới lịch" || broadcast.Status == "Đang phát" || broadcast.Status == "Chờ phát" || broadcast.Status == "Tạm ngưng" || broadcast.Status == "Đã duyệt"),
-                CanPause = isCurrentFacility && !isFromParent && broadcast.Status == "Đang phát" && !isPriority,
-                CanResume = isCurrentFacility && !isFromParent && broadcast.Status == "Tạm ngưng" && !isPriority,
-                IsFromParent = isFromParent,
-                Schedules = broadcast.Schedules.Select(s => new BroadcastScheduleResponseDto
-                {
-                    Id = s.Id,
-                    BroadcastId = s.BroadcastId,
-                    StartDate = s.StartDate,
-                    EndDate = s.EndDate,
-                    RepeatType = s.RepeatType,
-                    RepeatDays = s.RepeatDays,
-                    IsLocked = s.IsLocked,
-                    TimeSlots = s.TimeSlots.Select(t =>
-                    {
-                        int repCount = 1;
-                        if (isDurationLocked && playlistDuration > 0 && t.DurationSeconds > 0)
-                        {
-                            repCount = Math.Max(1, (int)Math.Round((double)t.DurationSeconds / playlistDuration));
-                        }
-                        return new BroadcastTimeSlotResponseDto
-                        {
-                            Id = t.Id,
-                            BroadcastScheduleId = t.BroadcastScheduleId,
-                            StartTime = t.StartTime,
-                            EndTime = t.EndTime,
-                            DurationSeconds = t.DurationSeconds,
-                            RepeatCount = repCount
-                        };
-                    }).ToList(),
-                    Devices = s.BroadcastDevices.Select(bd => new BroadcastDeviceResponseDto
-                    {
-                        Id = bd.Id,
-                        BroadcastScheduleId = bd.BroadcastScheduleId,
-                        DeviceId = bd.DeviceId,
-                        DeviceName = devicesMap.TryGetValue(bd.DeviceId, out var dInfo) ? dInfo.DeviceName : null,
-                        DeviceCode = dInfo.DeviceCode,
-                        DeviceStatus = bd.DeviceStatus,
-                        IsPreempted = bd.IsPreempted,
-                        PreemptedByBroadcastId = bd.PreemptedByBroadcastId
-                    }).ToList()
-                }).ToList()
-            };
-
-            return ApiResponse<BroadcastDetailResponseDto>.Ok(dto);
-        }
-
-        // =========================================================
-        // USR-BRD-02: THÊM BẢN TIN (Quét trùng lịch theo Chế độ Cơ sở / Thiết bị, khóa thời lượng Playlist)
-        // =========================================================
-        public async Task<ApiResponse<BroadcastDetailResponseDto>> CreateAsync(CreateBroadcastDto dto)
-        {
-            var facility = await _context.Facilities.FirstOrDefaultAsync(f => f.Id == dto.FacilityId && !f.IsDeleted);
-            if (facility == null)
-            {
-                return ApiResponse<BroadcastDetailResponseDto>.Fail("Cơ sở trực thuộc không tồn tại hoặc đã bị xóa!");
-            }
-
-            var org = await _context.Organizations.FirstOrDefaultAsync(o => o.Id == dto.OrganizationId && !o.IsDeleted);
-            if (org == null)
-            {
-                return ApiResponse<BroadcastDetailResponseDto>.Fail("Tổ chức không tồn tại hoặc đã bị xóa!");
-            }
-
-            var broadcastMode = await GetBroadcastModeAsync(dto.OrganizationId);
-
-            int playlistDuration = 0;
-            if (dto.ContentType == "Playlist")
-            {
-                if (!dto.PlaylistId.HasValue)
-                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Bản tin loại Playlist bắt buộc phải chọn PlaylistId!");
-                var playlist = await _context.Playlists.FirstOrDefaultAsync(p => p.Id == dto.PlaylistId.Value && !p.IsDeleted);
-                if (playlist == null)
-                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Playlist được chọn không tồn tại!");
-                playlistDuration = playlist.TotalDurationSeconds;
-            }
-            else if (dto.ContentType == "File")
-            {
-                if (!dto.MediaId.HasValue)
-                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Bản tin loại File bắt buộc phải chọn MediaId!");
-                var mediaExists = await _context.Media.AnyAsync(m => m.Id == dto.MediaId.Value && !m.IsDeleted);
-                if (!mediaExists)
-                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Tệp Media được chọn không tồn tại!");
-            }
-
-            bool isPriority = dto.Priority == 1 || dto.BroadcastType == "Ưu tiên" || dto.BroadcastType == "Khẩn cấp";
-
-            // KIỂM TRA QUY TẮC: Bản tin thường không được phép phát qua ngày, chỉ bản tin ưu tiên mới được phát qua ngày
-            if (dto.Schedules != null && dto.Schedules.Any())
-            {
-                foreach (var sch in dto.Schedules)
-                {
-                    if (sch.EndDate < sch.StartDate)
-                    {
-                        return ApiResponse<BroadcastDetailResponseDto>.Fail("Ngày kết thúc phát phải lớn hơn hoặc bằng ngày bắt đầu phát!");
-                    }
-
-                    if (!isPriority)
-                    {
-                        if (sch.StartDate.Date != sch.EndDate.Date)
-                        {
-                            return ApiResponse<BroadcastDetailResponseDto>.Fail(
-                                $"Bản tin thường không được phép phát qua ngày (Từ {sch.StartDate:yyyy-MM-dd} đến {sch.EndDate:yyyy-MM-dd}). Chỉ bản tin ưu tiên mới được phép phát qua ngày!");
-                        }
-
-                        if (sch.TimeSlots != null)
-                        {
-                            foreach (var slot in sch.TimeSlots)
-                            {
-                                if (slot.EndTime <= slot.StartTime)
-                                {
-                                    return ApiResponse<BroadcastDetailResponseDto>.Fail(
-                                        $"Bản tin thường không được cấu hình khung giờ phát qua đêm hoặc giờ kết thúc nhỏ hơn/bằng giờ bắt đầu ({slot.StartTime} - {slot.EndTime})!");
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            string code = string.IsNullOrWhiteSpace(dto.BroadcastCode)
-                ? $"BC-{DateTime.UtcNow:yyyyMMdd}-{Guid.NewGuid().ToString()[..6].ToUpper()}"
-                : dto.BroadcastCode.Trim();
-
-            var codeExists = await _context.Broadcasts.AnyAsync(b => b.BroadcastCode == code && !b.IsDeleted);
-            if (codeExists)
-            {
-                return ApiResponse<BroadcastDetailResponseDto>.Fail($"Mã bản tin '{code}' đã tồn tại trong hệ thống!");
-            }
-
-            // Lấy toàn bộ thiết bị của cơ sở nếu là chế độ "Phát theo cơ sở"
-            List<Guid> facilityAllDeviceIds = new List<Guid>();
-            if (broadcastMode == "Phát theo cơ sở")
-            {
-                facilityAllDeviceIds = await _context.Devices
-                    .AsNoTracking()
-                    .Where(d => d.FacilityId == dto.FacilityId && !d.IsDeleted)
-                    .Select(d => d.Id)
-                    .ToListAsync();
-            }
-
-            // QUÉT TRÙNG LỊCH (CONFLICT DETECTION)
-            var allConflictingItems = new List<ConflictingBroadcastItemDto>();
-            if (dto.Schedules != null && dto.Schedules.Any())
-            {
-                foreach (var sch in dto.Schedules)
-                {
-                    var targetDeviceIds = (broadcastMode == "Phát theo cơ sở")
-                        ? facilityAllDeviceIds
-                        : (sch.DeviceIds ?? new List<Guid>());
-
-                    if (sch.TimeSlots != null && sch.TimeSlots.Any() && targetDeviceIds.Any())
-                    {
-                        var conflictResult = await CheckConflictEngineAsync(
-                            dto.OrganizationId,
-                            dto.FacilityId,
-                            targetDeviceIds,
-                            sch.StartDate,
-                            sch.EndDate,
-                            sch.RepeatType,
-                            sch.RepeatDays,
-                            sch.TimeSlots,
-                            null,
-                            null);
-
-                        if (conflictResult.HasConflict)
-                        {
-                            allConflictingItems.AddRange(conflictResult.ConflictingBroadcasts);
-                        }
-                    }
-                }
-            }
-
-            if (allConflictingItems.Any())
-            {
-                var conflictingBroadcastIds = allConflictingItems.Select(c => c.BroadcastId).Distinct().ToList();
-
-                if (!dto.Overwrite)
-                {
-                    // Trả về lỗi chi tiết trùng lịch
-                    var distinctNames = allConflictingItems.Select(c => c.BroadcastName).Distinct().ToList();
-                    string summaryMsg = (broadcastMode == "Phát theo cơ sở")
-                        ? $"Cơ sở '{facility.FacilityName}' có {allConflictingItems.Select(c => c.DeviceId).Distinct().Count()} thiết bị trùng lịch phát với {distinctNames.Count} bản tin: {string.Join(", ", distinctNames.Select(n => $"'{n}'"))}. Vui lòng kiểm tra lại khung giờ hoặc sử dụng nút [Ghi đè]!"
-                        : $"Phát hiện trùng lịch trên các thiết bị: {string.Join("; ", allConflictingItems.Select(c => $"Thiết bị '{c.DeviceName}' trùng với bản tin '{c.BroadcastName}' lúc {c.NearestConflictTime:dd/MM/yyyy HH:mm} ({c.NearestConflictDurationMinutes} phút)").Distinct())}. Vui lòng kiểm tra lại khung giờ hoặc sử dụng nút [Ghi đè]!";
-
-                    var errorList = allConflictingItems
-                        .Select(c => $"Bản tin '{c.BroadcastName}' ({c.BroadcastCode}) - {(broadcastMode == "Phát theo cơ sở" ? $"Cơ sở: {c.FacilityName}" : $"Thiết bị: {c.DeviceName}")} [{c.StartTime:hh\\:mm} - {c.EndTime:hh\\:mm}]")
-                        .Distinct()
-                        .ToList();
-
-                    return ApiResponse<BroadcastDetailResponseDto>.Fail(summaryMsg, errorList);
-                }
-
-                // XỬ LÝ CỜ OVERWRITE = TRUE:
-                // Áp dụng cho: Bản tin ưu tiên HOẶC khi bản tin cơ sở cha ghi đè bản tin cơ sở con (ở cả tin thường và tin ưu tiên)
-                bool isParentOverridingChild = await IsParentOverridingChildBroadcastsAsync(dto.FacilityId, conflictingBroadcastIds);
-
-                if (!isPriority && !isParentOverridingChild)
-                {
-                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Chỉ bản tin ưu tiên hoặc bản tin của cơ sở cha mới được phép ghi đè lịch phát sóng (Overwrite)!");
-                }
-            }
-
-            // Xây dựng Description kèm tag PlayMode nếu chọn Phát ngay sau khi phê duyệt
-            string description = dto.Description?.Trim() ?? string.Empty;
-            if (dto.PlayMode == PLAY_MODE_IMMEDIATE && !description.Contains(TAG_PLAY_MODE_IMMEDIATE))
-            {
-                description = $"{TAG_PLAY_MODE_IMMEDIATE} {description}".Trim();
-            }
-
-            var broadcast = new Broadcast
-            {
-                BroadcastCode = code,
-                BroadcastName = dto.BroadcastName.Trim(),
-                Description = string.IsNullOrWhiteSpace(description) ? null : description,
-                BroadcastType = isPriority ? (dto.BroadcastType == "Khẩn cấp" ? "Khẩn cấp" : "Ưu tiên") : "Thường",
-                Priority = isPriority ? 1 : 2,
-                Status = "Chờ duyệt", // Mặc định khởi tạo luôn là "Chờ duyệt"
-                ContentType = dto.ContentType.Trim(),
-                MediaId = dto.ContentType == "File" ? dto.MediaId : null,
-                PlaylistId = dto.ContentType == "Playlist" ? dto.PlaylistId : null,
-                OrganizationId = dto.OrganizationId,
-                FacilityId = dto.FacilityId,
-                CreatedBy = dto.CreatedBy,
-                CreatedAt = DateTimeOffset.UtcNow
-            };
-
-            if (dto.Schedules != null && dto.Schedules.Any())
-            {
-                foreach (var schDto in dto.Schedules)
-                {
-                    var schedule = new BroadcastSchedule
-                    {
-                        BroadcastId = broadcast.Id,
-                        StartDate = schDto.StartDate,
-                        EndDate = schDto.EndDate,
-                        RepeatType = string.IsNullOrWhiteSpace(schDto.RepeatType) ? "Không lặp" : schDto.RepeatType.Trim(),
-                        RepeatDays = schDto.RepeatDays,
-                        CreatedAt = DateTimeOffset.UtcNow
-                    };
-
-                    if (schDto.TimeSlots != null)
-                    {
-                        foreach (var slotDto in schDto.TimeSlots)
-                        {
-                            int repeatCount = slotDto.RepeatCount > 0 ? slotDto.RepeatCount : 1;
-                            // USR-BRD-02: Khóa không cho chỉnh lại thời lượng nếu nguồn phát là Danh sách phát (Playlist)
-                            int duration;
-                            if (dto.ContentType == "Playlist" && playlistDuration > 0)
-                            {
-                                duration = playlistDuration * repeatCount;
-                            }
-                            else
-                            {
-                                duration = slotDto.DurationSeconds > 0
-                                    ? slotDto.DurationSeconds * repeatCount
-                                    : (int)(slotDto.EndTime - slotDto.StartTime).TotalSeconds * repeatCount;
-                            }
-
-                            schedule.TimeSlots.Add(new BroadcastTimeSlot
-                            {
-                                BroadcastScheduleId = schedule.Id,
-                                StartTime = slotDto.StartTime,
-                                EndTime = slotDto.EndTime,
-                                DurationSeconds = Math.Max(0, duration),
-                                CreatedAt = DateTimeOffset.UtcNow
-                            });
-                        }
-                    }
-
-                    var assignedDeviceIds = (broadcastMode == "Phát theo cơ sở")
-                        ? facilityAllDeviceIds
-                        : (schDto.DeviceIds?.Distinct().ToList() ?? new List<Guid>());
-
-                    foreach (var devId in assignedDeviceIds)
-                    {
-                        schedule.BroadcastDevices.Add(new BroadcastDevice
-                        {
-                            BroadcastScheduleId = schedule.Id,
-                            DeviceId = devId,
-                            DeviceStatus = "Chờ phát",
-                            CreatedAt = DateTimeOffset.UtcNow
-                        });
-                    }
-
-                    broadcast.Schedules.Add(schedule);
-                }
-            }
-
-            _context.Broadcasts.Add(broadcast);
-            await _context.SaveChangesAsync();
-
-            // Thực hiện ghi đè & gửi thông báo NTF-09 cho người tạo bản tin bị đè
-            if (dto.Overwrite && allConflictingItems.Any())
-            {
-                var conflictingBroadcastIds = allConflictingItems.Select(c => c.BroadcastId).Distinct().ToList();
-                await PreemptAndNotifyOverwrittenBroadcastsAsync(broadcast, conflictingBroadcastIds);
-            }
-
-            return await GetByIdAsync(broadcast.Id);
-        }
-
-        // =========================================================
-        // API CHECK CONFLICT TRƯỚC KHI TẠO (CONFLICT ENGINE API)
-        // =========================================================
-        public async Task<ApiResponse<ConflictCheckResultDto>> CheckConflictApiAsync(CheckConflictRequestDto dto)
-        {
-            var broadcastMode = await GetBroadcastModeAsync(dto.OrganizationId);
-            List<Guid> targetDeviceIds;
-
-            if (broadcastMode == "Phát theo cơ sở")
-            {
-                targetDeviceIds = await _context.Devices
-                    .AsNoTracking()
-                    .Where(d => d.FacilityId == dto.FacilityId && !d.IsDeleted)
-                    .Select(d => d.Id)
-                    .ToListAsync();
-            }
-            else
-            {
-                targetDeviceIds = dto.DeviceIds ?? new List<Guid>();
-            }
-
-            var result = await CheckConflictEngineAsync(
-                dto.OrganizationId,
-                dto.FacilityId,
-                targetDeviceIds,
-                dto.StartDate,
-                dto.EndDate,
-                dto.RepeatType,
-                dto.RepeatDays,
-                dto.TimeSlots,
-                dto.ExcludeBroadcastId,
-                null);
-
-            return ApiResponse<ConflictCheckResultDto>.Ok(result);
-        }
-
-        // =========================================================
-        // USR-BRD-04: CHỈNH SỬA (Chỉ sửa bản tin Chờ duyệt, khóa thời lượng Playlist)
-        // =========================================================
-        public async Task<ApiResponse<BroadcastDetailResponseDto>> UpdateAsync(Guid id, UpdateBroadcastDto dto, Guid? requestingFacilityId = null)
-        {
-            var broadcast = await _context.Broadcasts.FirstOrDefaultAsync(b => b.Id == id && !b.IsDeleted);
-            if (broadcast == null)
-            {
-                return ApiResponse<BroadcastDetailResponseDto>.Fail("Không tìm thấy bản tin!");
-            }
-
-            // KIỂM TRA QUY TẮC: "Chỉ sửa bản tin Chờ duyệt"
-            if (broadcast.Status != "Chờ duyệt")
-            {
-                return ApiResponse<BroadcastDetailResponseDto>.Fail($"Không thể chỉnh sửa bản tin khi đang ở trạng thái '{broadcast.Status}'. Chỉ sửa bản tin 'Chờ duyệt'!");
-            }
-
-            // USR-BRD-01: Bản tin do cơ sở cha tạo chỉ cho cơ sở con xem chi tiết, không sửa
-            if (requestingFacilityId.HasValue && requestingFacilityId.Value != Guid.Empty && requestingFacilityId.Value != broadcast.FacilityId)
-            {
-                var ancestors = await GetAncestorFacilityIdsAsync(requestingFacilityId.Value);
-                if (ancestors.Contains(broadcast.FacilityId))
-                {
-                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Bản tin do cơ sở cha tạo chỉ cho phép xem chi tiết, không được chỉnh sửa (USR-BRD-01)!");
-                }
-            }
-
-            bool isPriority = dto.Priority == 1 || dto.BroadcastType == "Ưu tiên" || dto.BroadcastType == "Khẩn cấp";
-
-            int playlistDuration = 0;
-            if (dto.ContentType == "File")
-            {
-                if (!dto.MediaId.HasValue)
-                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Bản tin loại File bắt buộc phải chọn MediaId!");
-                var mediaExists = await _context.Media.AnyAsync(m => m.Id == dto.MediaId.Value && !m.IsDeleted);
-                if (!mediaExists)
-                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Tệp Media được chọn không tồn tại!");
-            }
-            else if (dto.ContentType == "Playlist")
-            {
-                if (!dto.PlaylistId.HasValue)
-                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Bản tin loại Playlist bắt buộc phải chọn PlaylistId!");
-                var playlist = await _context.Playlists.FirstOrDefaultAsync(p => p.Id == dto.PlaylistId.Value && !p.IsDeleted);
-                if (playlist == null)
-                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Playlist được chọn không tồn tại!");
-                playlistDuration = playlist.TotalDurationSeconds;
-            }
-
-            // Kiểm tra lịch phát nếu có cập nhật
-            if (dto.Schedules != null && dto.Schedules.Any())
-            {
-                foreach (var sch in dto.Schedules)
-                {
-                    if (sch.EndDate < sch.StartDate)
-                    {
-                        return ApiResponse<BroadcastDetailResponseDto>.Fail("Ngày kết thúc phát phải lớn hơn hoặc bằng ngày bắt đầu phát!");
-                    }
-
-                    if (!isPriority)
-                    {
-                        if (sch.StartDate.Date != sch.EndDate.Date)
-                        {
-                            return ApiResponse<BroadcastDetailResponseDto>.Fail(
-                                $"Bản tin thường không được phép phát qua ngày (Từ {sch.StartDate:yyyy-MM-dd} đến {sch.EndDate:yyyy-MM-dd}). Chỉ bản tin ưu tiên mới được phép phát qua ngày!");
-                        }
-
-                        if (sch.TimeSlots != null)
-                        {
-                            foreach (var slot in sch.TimeSlots)
-                            {
-                                if (slot.EndTime <= slot.StartTime)
-                                {
-                                    return ApiResponse<BroadcastDetailResponseDto>.Fail(
-                                        $"Bản tin thường không được cấu hình khung giờ phát qua đêm hoặc giờ kết thúc nhỏ hơn/bằng giờ bắt đầu ({slot.StartTime} - {slot.EndTime})!");
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            string description = dto.Description?.Trim() ?? string.Empty;
-            if (dto.PlayMode == PLAY_MODE_IMMEDIATE && !description.Contains(TAG_PLAY_MODE_IMMEDIATE))
-            {
-                description = $"{TAG_PLAY_MODE_IMMEDIATE} {description}".Trim();
-            }
-            else if (dto.PlayMode == PLAY_MODE_SCHEDULED)
-            {
-                description = description.Replace(TAG_PLAY_MODE_IMMEDIATE, "").Trim();
-            }
-
-            broadcast.BroadcastName = dto.BroadcastName.Trim();
-            broadcast.Description = string.IsNullOrWhiteSpace(description) ? null : description;
-            broadcast.BroadcastType = isPriority ? (dto.BroadcastType == "Khẩn cấp" ? "Khẩn cấp" : "Ưu tiên") : "Thường";
-            broadcast.Priority = isPriority ? 1 : 2;
-            broadcast.ContentType = dto.ContentType.Trim();
-            broadcast.MediaId = dto.ContentType == "File" ? dto.MediaId : null;
-            broadcast.PlaylistId = dto.ContentType == "Playlist" ? dto.PlaylistId : null;
-            broadcast.UpdatedAt = DateTimeOffset.UtcNow;
-
-            await _context.SaveChangesAsync();
-            return await GetByIdAsync(broadcast.Id, requestingFacilityId);
-        }
-
-        // =========================================================
-        // USR-BRD-05: XÓA (Chỉ xóa bản tin Chờ duyệt, Từ chối duyệt hoặc Đã hủy)
-        // =========================================================
-        public async Task<ApiResponse<bool>> DeleteAsync(Guid id, Guid? requestingFacilityId = null)
-        {
-            var broadcast = await _context.Broadcasts
-                .Include(b => b.Schedules)
-                    .ThenInclude(s => s.TimeSlots)
-                .Include(b => b.Schedules)
-                    .ThenInclude(s => s.BroadcastDevices)
-                .FirstOrDefaultAsync(b => b.Id == id && !b.IsDeleted);
-
-            if (broadcast == null)
-            {
-                return ApiResponse<bool>.Fail("Không tìm thấy bản tin!");
-            }
-
-            // USR-BRD-01: Chặn cơ sở con xóa bản tin cha
-            if (requestingFacilityId.HasValue && requestingFacilityId.Value != Guid.Empty && requestingFacilityId.Value != broadcast.FacilityId)
-            {
-                var ancestors = await GetAncestorFacilityIdsAsync(requestingFacilityId.Value);
-                if (ancestors.Contains(broadcast.FacilityId))
-                {
-                    return ApiResponse<bool>.Fail("Bản tin do cơ sở cha tạo chỉ cho phép xem chi tiết, không được phép xóa (USR-BRD-01)!");
-                }
-            }
-
-            // KIỂM TRA QUY TẮC: "chỉ xóa bản tin Chờ duyệt, Từ chối duyệt, Đã hủy"
-            var allowedStatuses = new[] { "Chờ duyệt", "Từ chối duyệt", "Đã hủy" };
-            if (!allowedStatuses.Contains(broadcast.Status))
-            {
-                return ApiResponse<bool>.Fail($"Không thể xóa bản tin đang ở trạng thái '{broadcast.Status}'. Chỉ xóa bản tin Chờ duyệt, Từ chối duyệt hoặc Đã hủy!");
-            }
-
-            var now = DateTimeOffset.UtcNow;
-            broadcast.IsDeleted = true;
-            broadcast.UpdatedAt = now;
-
-            foreach (var s in broadcast.Schedules)
-            {
-                s.IsDeleted = true;
-                s.UpdatedAt = now;
-                foreach (var ts in s.TimeSlots)
-                {
-                    ts.IsDeleted = true;
-                    ts.UpdatedAt = now;
-                }
-                foreach (var bd in s.BroadcastDevices)
-                {
-                    bd.IsDeleted = true;
-                    bd.UpdatedAt = now;
-                }
-            }
-
-            await _context.SaveChangesAsync();
-            return ApiResponse<bool>.Ok(true, "Xóa bản tin thành công!");
-        }
-
-        // =========================================================
-        // USR-BRD-06: DUYỆT (Hỗ trợ Phát ngay sau khi phê duyệt hoặc Phát theo lịch, bản tin ưu tiên đè tin trước)
-        // =========================================================
-        public async Task<ApiResponse<BroadcastDetailResponseDto>> ApproveAsync(Guid id, ApproveBroadcastDto dto, Guid? requestingFacilityId = null)
-        {
-            var broadcast = await _context.Broadcasts
-                .Include(b => b.Schedules)
-                    .ThenInclude(s => s.BroadcastDevices)
-                .FirstOrDefaultAsync(b => b.Id == id && !b.IsDeleted);
-
-            if (broadcast == null)
-            {
-                return ApiResponse<BroadcastDetailResponseDto>.Fail("Không tìm thấy bản tin!");
-            }
-
-            // USR-BRD-01: Chặn cơ sở con duyệt bản tin cha
-            if (requestingFacilityId.HasValue && requestingFacilityId.Value != Guid.Empty && requestingFacilityId.Value != broadcast.FacilityId)
-            {
-                var ancestors = await GetAncestorFacilityIdsAsync(requestingFacilityId.Value);
-                if (ancestors.Contains(broadcast.FacilityId))
-                {
-                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Bản tin do cơ sở cha tạo chỉ cho phép xem chi tiết, không được phép phê duyệt (USR-BRD-01)!");
-                }
-            }
-
-            if (broadcast.Status != "Chờ duyệt")
-            {
-                return ApiResponse<BroadcastDetailResponseDto>.Fail($"Bản tin đang ở trạng thái '{broadcast.Status}'. Chỉ duyệt bản tin Chờ duyệt!");
-            }
-
-            bool isImmediate = broadcast.Description != null && broadcast.Description.Contains(TAG_PLAY_MODE_IMMEDIATE);
-
-            // Chế độ phát: "Phát ngay sau khi phê duyệt" -> chuyển sang "Đang phát", ngược lại -> "Chưa phát"
-            broadcast.Status = isImmediate ? "Đang phát" : "Chưa phát";
-            broadcast.ApprovedAt = DateTimeOffset.UtcNow;
-            broadcast.ApprovedBy = dto.ApprovedBy;
-            broadcast.RejectionReason = null;
-            broadcast.UpdatedAt = DateTimeOffset.UtcNow;
-
-            // KIỂM TRA QUY TẮC: "Bản tin ưu tiên: duyệt sau phát đè lên bản tin duyệt trước"
-            bool isPriority = broadcast.Priority == 1 || broadcast.BroadcastType == "Ưu tiên" || broadcast.BroadcastType == "Khẩn cấp";
-            if (isPriority || dto.Overwrite)
-            {
-                await PreemptConflictingDevicesAsync(broadcast.Id);
-            }
-
-            await _context.SaveChangesAsync();
-
-            // Kích hoạt realtime dispatcher phát sóng ngay tức thì nếu là chế độ "Phát ngay sau khi phê duyệt" hoặc là bản tin ưu tiên
-            if (_realtimeDispatcher != null)
-            {
-                try
-                {
-                    await _realtimeDispatcher.DispatchBroadcastToDevicesAsync(broadcast.Id);
-                }
-                catch (Exception ex)
-                {
-                    _logger?.LogWarning(ex, "Lỗi realtime dispatch sau khi duyệt bản tin {BroadcastId}", broadcast.Id);
-                }
-            }
-
-            return await GetByIdAsync(broadcast.Id, requestingFacilityId);
-        }
-
-        // =========================================================
-        // USR-BRD-07: TỪ CHỐI PHÊ DUYỆT (Chỉ với bản tin Chờ duyệt. Lý do tối đa 510 ký tự)
-        // =========================================================
-        public async Task<ApiResponse<BroadcastDetailResponseDto>> RejectAsync(Guid id, RejectBroadcastDto dto, Guid? requestingFacilityId = null)
-        {
-            var broadcast = await _context.Broadcasts.FirstOrDefaultAsync(b => b.Id == id && !b.IsDeleted);
-            if (broadcast == null)
-            {
-                return ApiResponse<BroadcastDetailResponseDto>.Fail("Không tìm thấy bản tin!");
-            }
-
-            // USR-BRD-01: Chặn cơ sở con từ chối bản tin cha
-            if (requestingFacilityId.HasValue && requestingFacilityId.Value != Guid.Empty && requestingFacilityId.Value != broadcast.FacilityId)
-            {
-                var ancestors = await GetAncestorFacilityIdsAsync(requestingFacilityId.Value);
-                if (ancestors.Contains(broadcast.FacilityId))
-                {
-                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Bản tin do cơ sở cha tạo chỉ cho phép xem chi tiết, không được phép thao tác (USR-BRD-01)!");
-                }
-            }
-
-            if (broadcast.Status != "Chờ duyệt")
-            {
-                return ApiResponse<BroadcastDetailResponseDto>.Fail($"Bản tin đang ở trạng thái '{broadcast.Status}'. Chỉ từ chối bản tin Chờ duyệt!");
-            }
-
-            // KIỂM TRA QUY TẮC: "từ chối duyệt bắt buộc nhập lý do tối đa 510 ký tự"
-            if (string.IsNullOrWhiteSpace(dto.RejectionReason))
-            {
-                return ApiResponse<BroadcastDetailResponseDto>.Fail("Bắt buộc phải nhập lý do từ chối!");
-            }
-            if (dto.RejectionReason.Trim().Length > 510)
-            {
-                return ApiResponse<BroadcastDetailResponseDto>.Fail($"Lý do từ chối tối đa 510 ký tự! Bạn đã nhập {dto.RejectionReason.Trim().Length} ký tự.");
-            }
-
-            broadcast.Status = "Từ chối duyệt";
-            broadcast.RejectionReason = dto.RejectionReason.Trim();
-            broadcast.ApprovedAt = DateTimeOffset.UtcNow;
-            broadcast.ApprovedBy = dto.RejectedBy;
-            broadcast.UpdatedAt = DateTimeOffset.UtcNow;
-
-            await _context.SaveChangesAsync();
-            return await GetByIdAsync(broadcast.Id, requestingFacilityId);
-        }
-
-        // =========================================================
-        // USR-BRD-08: HỦY BẢN TIN (Chỉ hủy bản tin Đã duyệt)
-        // =========================================================
-        public async Task<ApiResponse<bool>> CancelAsync(Guid id, CancelBroadcastDto dto, Guid? requestingFacilityId = null)
-        {
-            var broadcast = await _context.Broadcasts
-                .Include(b => b.Schedules)
-                    .ThenInclude(s => s.BroadcastDevices)
-                .FirstOrDefaultAsync(b => b.Id == id && !b.IsDeleted);
-
-            if (broadcast == null)
-            {
-                return ApiResponse<bool>.Fail("Không tìm thấy bản tin!");
-            }
-
-            // USR-BRD-01: Chặn cơ sở con hủy bản tin cha
-            if (requestingFacilityId.HasValue && requestingFacilityId.Value != Guid.Empty && requestingFacilityId.Value != broadcast.FacilityId)
-            {
-                var ancestors = await GetAncestorFacilityIdsAsync(requestingFacilityId.Value);
-                if (ancestors.Contains(broadcast.FacilityId))
-                {
-                    return ApiResponse<bool>.Fail("Bản tin do cơ sở cha tạo chỉ cho phép xem chi tiết, không có quyền hủy (USR-BRD-01)!");
-                }
-            }
-
-            // KIỂM TRA QUY TẮC: "chỉ hủy bản tin Đã duyệt"
-            var approvedStatuses = new[] { "Chưa phát", "Sắp tới lịch", "Đang phát", "Chờ phát", "Tạm ngưng", "Đã duyệt" };
-            if (!approvedStatuses.Contains(broadcast.Status))
-            {
-                return ApiResponse<bool>.Fail($"Không thể hủy bản tin đang ở trạng thái '{broadcast.Status}'. Chỉ hủy bản tin Đã duyệt!");
-            }
-
-            broadcast.Status = "Đã hủy";
-            if (!string.IsNullOrWhiteSpace(dto.Reason))
-            {
-                broadcast.Description = (broadcast.Description + $" [Lý do hủy: {dto.Reason.Trim()}]").Trim();
-            }
-            broadcast.UpdatedAt = DateTimeOffset.UtcNow;
-
-            // Dừng phát trên các thiết bị nếu đang phát
-            await SendStopCommandToDevicesAsync(broadcast, "BroadcastCancelled");
-
-            await _context.SaveChangesAsync();
-            return ApiResponse<bool>.Ok(true, "Đã hủy bản tin thành công!");
-        }
-
-        // =========================================================
-        // USR-BRD-09: DỪNG PHÁT (Chỉ với bản tin Đang phát; không áp dụng cho bản tin ưu tiên)
-        // =========================================================
-        public async Task<ApiResponse<BroadcastDetailResponseDto>> PauseAsync(Guid id, PauseBroadcastDto dto, Guid? requestingFacilityId = null)
-        {
-            var broadcast = await _context.Broadcasts
-                .Include(b => b.Schedules)
-                    .ThenInclude(s => s.BroadcastDevices)
-                .FirstOrDefaultAsync(b => b.Id == id && !b.IsDeleted);
-
-            if (broadcast == null)
-            {
-                return ApiResponse<BroadcastDetailResponseDto>.Fail("Không tìm thấy bản tin!");
-            }
-
-            // USR-BRD-01: Chặn cơ sở con dừng phát bản tin cha
-            if (requestingFacilityId.HasValue && requestingFacilityId.Value != Guid.Empty && requestingFacilityId.Value != broadcast.FacilityId)
-            {
-                var ancestors = await GetAncestorFacilityIdsAsync(requestingFacilityId.Value);
-                if (ancestors.Contains(broadcast.FacilityId))
-                {
-                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Bản tin do cơ sở cha tạo chỉ cho phép xem chi tiết, không được phép thao tác (USR-BRD-01)!");
-                }
-            }
-
-            // KIỂM TRA QUY TẮC: "Bản tin ưu tiên: không áp dụng dừng phát/tiếp tục phát"
-            if (broadcast.Priority == 1 || broadcast.BroadcastType == "Ưu tiên" || broadcast.BroadcastType == "Khẩn cấp")
-            {
-                return ApiResponse<BroadcastDetailResponseDto>.Fail("Bản tin ưu tiên không áp dụng tính năng tạm dừng phát!");
-            }
-
-            if (broadcast.Status != "Đang phát")
-            {
-                return ApiResponse<BroadcastDetailResponseDto>.Fail($"Bản tin đang ở trạng thái '{broadcast.Status}'. Chỉ dừng phát bản tin Đang phát!");
-            }
-
-            broadcast.Status = "Tạm ngưng";
-            broadcast.UpdatedAt = DateTimeOffset.UtcNow;
-
-            foreach (var sch in broadcast.Schedules)
-            {
-                foreach (var bd in sch.BroadcastDevices)
-                {
-                    if (bd.DeviceStatus == "Đang phát")
-                    {
-                        bd.DeviceStatus = "Tạm ngưng";
-                        bd.UpdatedAt = DateTimeOffset.UtcNow;
-                    }
-                }
-            }
-
-            await SendStopCommandToDevicesAsync(broadcast, "BroadcastPaused");
-
-            await _context.SaveChangesAsync();
-            return await GetByIdAsync(broadcast.Id, requestingFacilityId);
-        }
-
-        // =========================================================
-        // USR-BRD-10: TIẾP TỤC PHÁT (Chỉ với bản tin Tạm ngưng; không áp dụng cho bản tin ưu tiên)
-        // =========================================================
-        public async Task<ApiResponse<BroadcastDetailResponseDto>> ResumeAsync(Guid id, Guid? requestingFacilityId = null)
-        {
-            var broadcast = await _context.Broadcasts
-                .Include(b => b.Schedules)
-                    .ThenInclude(s => s.BroadcastDevices)
-                .FirstOrDefaultAsync(b => b.Id == id && !b.IsDeleted);
-
-            if (broadcast == null)
-            {
-                return ApiResponse<BroadcastDetailResponseDto>.Fail("Không tìm thấy bản tin!");
-            }
-
-            // USR-BRD-01: Chặn cơ sở con tiếp tục phát bản tin cha
-            if (requestingFacilityId.HasValue && requestingFacilityId.Value != Guid.Empty && requestingFacilityId.Value != broadcast.FacilityId)
-            {
-                var ancestors = await GetAncestorFacilityIdsAsync(requestingFacilityId.Value);
-                if (ancestors.Contains(broadcast.FacilityId))
-                {
-                    return ApiResponse<BroadcastDetailResponseDto>.Fail("Bản tin do cơ sở cha tạo chỉ cho phép xem chi tiết, không được phép thao tác (USR-BRD-01)!");
-                }
-            }
-
-            // KIỂM TRA QUY TẮC: "Bản tin ưu tiên: không áp dụng dừng phát/tiếp tục phát"
-            if (broadcast.Priority == 1 || broadcast.BroadcastType == "Ưu tiên" || broadcast.BroadcastType == "Khẩn cấp")
-            {
-                return ApiResponse<BroadcastDetailResponseDto>.Fail("Bản tin ưu tiên không áp dụng tính năng tiếp tục phát!");
-            }
-
-            if (broadcast.Status != "Tạm ngưng")
-            {
-                return ApiResponse<BroadcastDetailResponseDto>.Fail($"Bản tin đang ở trạng thái '{broadcast.Status}'. Chỉ tiếp tục phát bản tin Tạm ngưng!");
-            }
-
-            broadcast.Status = "Đang phát";
-            broadcast.UpdatedAt = DateTimeOffset.UtcNow;
-
-            foreach (var sch in broadcast.Schedules)
-            {
-                foreach (var bd in sch.BroadcastDevices)
-                {
-                    if (bd.DeviceStatus == "Tạm ngưng")
-                    {
-                        bd.DeviceStatus = "Đang phát";
-                        bd.UpdatedAt = DateTimeOffset.UtcNow;
-                    }
-                }
-            }
-
-            await _context.SaveChangesAsync();
-
-            if (_realtimeDispatcher != null)
-            {
-                try
-                {
-                    await _realtimeDispatcher.DispatchBroadcastToDevicesAsync(broadcast.Id);
-                }
-                catch (Exception ex)
-                {
-                    _logger?.LogWarning(ex, "Lỗi realtime dispatch khi resume bản tin {BroadcastId}", broadcast.Id);
-                }
-            }
-
-            return await GetByIdAsync(broadcast.Id, requestingFacilityId);
-        }
-
-        // =========================================================
-        // USR-BRD-11: BẢN TIN CƠ SỞ CON (Xem danh sách bản tin của cơ sở con)
-        // =========================================================
-        public async Task<ApiResponse<PagedResult<BroadcastListResponseDto>>> GetSubFacilityBroadcastsAsync(
-            Guid parentFacilityId,
-            string? search,
-            string? status = null,
-            string? broadcastType = null,
-            int pageIndex = 1,
-            int pageSize = 10,
-            Guid? subFacilityId = null,
-            Guid? deviceId = null,
-            DateTimeOffset? startDateFrom = null,
-            DateTimeOffset? startDateTo = null,
-            string? broadcastForm = null)
-        {
-            var parent = await _context.Facilities.AsNoTracking().FirstOrDefaultAsync(f => f.Id == parentFacilityId && !f.IsDeleted);
-            if (parent == null)
-            {
-                return ApiResponse<PagedResult<BroadcastListResponseDto>>.Fail("Không tìm thấy cơ sở cha!");
-            }
-
-            var subFacilityIds = await GetAllSubFacilityIdsAsync(parentFacilityId);
-            if (!subFacilityIds.Any())
-            {
-                var emptyResult = PagedResult<BroadcastListResponseDto>.Create(new List<BroadcastListResponseDto>(), 0, pageIndex, pageSize);
-                return ApiResponse<PagedResult<BroadcastListResponseDto>>.Ok(emptyResult);
-            }
-
-            if (subFacilityId.HasValue && subFacilityId.Value != Guid.Empty && subFacilityIds.Contains(subFacilityId.Value))
-            {
-                subFacilityIds = new List<Guid> { subFacilityId.Value };
-            }
-
-            var query = _context.Broadcasts
-                .AsNoTracking()
-                .Where(b => !b.IsDeleted && subFacilityIds.Contains(b.FacilityId));
-
-            if (!string.IsNullOrWhiteSpace(status) && status.Trim() != "Tất cả")
-            {
-                query = query.Where(b => b.Status == status.Trim());
-            }
-
-            if (!string.IsNullOrWhiteSpace(broadcastType) && broadcastType.Trim() != "Tất cả")
-            {
-                var typeTrim = broadcastType.Trim();
-                if (typeTrim.Equals("Tin thường", StringComparison.OrdinalIgnoreCase) || typeTrim.Equals("Thường", StringComparison.OrdinalIgnoreCase))
-                {
-                    query = query.Where(b => b.BroadcastType == "Thường" && b.Priority != 1);
-                }
-                else if (typeTrim.Equals("Tin ưu tiên", StringComparison.OrdinalIgnoreCase) || typeTrim.Equals("Ưu tiên", StringComparison.OrdinalIgnoreCase) || typeTrim.Equals("Khẩn cấp", StringComparison.OrdinalIgnoreCase))
-                {
-                    query = query.Where(b => b.BroadcastType == "Khẩn cấp" || b.BroadcastType == "Ưu tiên" || b.Priority == 1);
-                }
-                else
-                {
-                    query = query.Where(b => b.BroadcastType == typeTrim);
-                }
-            }
-
-            if (deviceId.HasValue && deviceId.Value != Guid.Empty)
-            {
-                var targetDevId = deviceId.Value;
-                query = query.Where(b => b.Schedules.Any(s => !s.IsDeleted && s.BroadcastDevices.Any(bd => !bd.IsDeleted && bd.DeviceId == targetDevId)));
-            }
-
-            if (startDateFrom.HasValue)
-            {
-                var fromDate = new DateTimeOffset(startDateFrom.Value.UtcDateTime.Date, TimeSpan.Zero);
-                query = query.Where(b => b.Schedules.Any(s => !s.IsDeleted && s.StartDate >= fromDate));
-            }
-
-            if (startDateTo.HasValue)
-            {
-                var toDate = new DateTimeOffset(startDateTo.Value.UtcDateTime.Date.AddDays(1), TimeSpan.Zero);
-                query = query.Where(b => b.Schedules.Any(s => !s.IsDeleted && s.StartDate < toDate));
-            }
-
-            if (!string.IsNullOrWhiteSpace(broadcastForm) && broadcastForm.Trim() != "Tất cả")
-            {
-                var formTrim = broadcastForm.Trim();
-                if (formTrim.Equals("Bản tin nhanh", StringComparison.OrdinalIgnoreCase))
-                {
-                    query = query.Where(b => b.Description != null && b.Description.Contains(TAG_PLAY_MODE_IMMEDIATE));
-                }
-                else if (formTrim.Equals("Bản tin tiêu chuẩn", StringComparison.OrdinalIgnoreCase))
-                {
-                    query = query.Where(b => b.Description == null || !b.Description.Contains(TAG_PLAY_MODE_IMMEDIATE));
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(search))
-            {
-                var term = search.Trim().ToLower();
-                query = query.Where(b => b.BroadcastCode.ToLower().Contains(term) || b.BroadcastName.ToLower().Contains(term) || (b.Description != null && b.Description.ToLower().Contains(term)));
-            }
-
-            var totalCount = await query.CountAsync();
-
-            var broadcasts = await query
-                .OrderByDescending(b => b.CreatedAt)
-                .Skip((pageIndex - 1) * pageSize)
-                .Take(pageSize)
-                .Select(b => new
-                {
-                    b.Id,
-                    b.BroadcastCode,
-                    b.BroadcastName,
-                    b.Description,
-                    b.BroadcastType,
-                    b.Priority,
-                    b.Status,
-                    b.ContentType,
-                    b.OrganizationId,
-                    b.FacilityId,
-                    b.ApprovedAt,
-                    b.ApprovedBy,
-                    b.CreatedBy,
-                    b.CreatedAt,
-                    TotalSchedules = b.Schedules.Count(s => !s.IsDeleted),
-                    FirstSchedule = b.Schedules
-                        .Where(s => !s.IsDeleted)
-                        .OrderBy(s => s.StartDate)
-                        .Select(s => new
-                        {
-                            s.StartDate,
-                            s.EndDate,
-                            TimeSlots = s.TimeSlots
-                                .Where(ts => !ts.IsDeleted)
-                                .OrderBy(ts => ts.StartTime)
-                                .Select(ts => new
-                                {
-                                    ts.StartTime,
-                                    ts.EndTime
-                                })
-                                .ToList()
-                        })
-                        .FirstOrDefault()
-                })
-                .ToListAsync();
-
-            var facilityMap = await _context.Facilities
-                .AsNoTracking()
-                .Where(f => subFacilityIds.Contains(f.Id))
-                .ToDictionaryAsync(f => f.Id, f => f.FacilityName);
-
-            var creatorIds = broadcasts
-                .Where(b => b.CreatedBy.HasValue)
-                .Select(b => b.CreatedBy!.Value)
-                .Distinct()
-                .ToList();
-
-            var userMap = new Dictionary<Guid, string>();
-            if (creatorIds.Any())
-            {
-                userMap = await _context.Users
-                    .AsNoTracking()
-                    .Where(u => creatorIds.Contains(u.Id))
-                    .ToDictionaryAsync(u => u.Id, u => u.FullName);
-            }
-
-            var items = broadcasts.Select(b =>
-            {
-                facilityMap.TryGetValue(b.FacilityId, out var fName);
-                bool isPriority = b.Priority == 1 || b.BroadcastType == "Ưu tiên" || b.BroadcastType == "Khẩn cấp";
-
-                var isImmediate = (b.Description != null && b.Description.Contains(TAG_PLAY_MODE_IMMEDIATE));
-                var playMode = isImmediate ? PLAY_MODE_IMMEDIATE : PLAY_MODE_SCHEDULED;
-                var broadcastForm = isImmediate ? "Bản tin nhanh" : "Bản tin tiêu chuẩn";
-                var broadcastTypeDisplay = isPriority ? "Tin ưu tiên" : "Tin thường";
-                var cleanDesc = b.Description?.Replace(TAG_PLAY_MODE_IMMEDIATE, "").Trim();
-
-                string broadcastDates = "-";
-                string broadcastTimes = "-";
-                if (b.FirstSchedule != null)
-                {
-                    broadcastDates = $"{b.FirstSchedule.StartDate:dd/MM/yyyy} - {b.FirstSchedule.EndDate:dd/MM/yyyy}";
-                    if (b.FirstSchedule.TimeSlots != null && b.FirstSchedule.TimeSlots.Any())
-                    {
-                        broadcastTimes = string.Join(", ", b.FirstSchedule.TimeSlots.Select(ts => $"{ts.StartTime:hh\\:mm\\:ss} - {ts.EndTime:hh\\:mm\\:ss}"));
-                    }
-                }
-
-                string createdByName = "Nguyễn Văn A";
-                if (b.CreatedBy.HasValue && userMap.TryGetValue(b.CreatedBy.Value, out var uName) && !string.IsNullOrWhiteSpace(uName))
-                {
-                    createdByName = uName;
-                }
-
-                return new BroadcastListResponseDto
-                {
-                    Id = b.Id,
-                    BroadcastCode = b.BroadcastCode,
-                    BroadcastName = b.BroadcastName,
-                    Description = cleanDesc,
-                    BroadcastType = b.BroadcastType,
-                    Priority = b.Priority,
-                    Status = b.Status,
-                    PlayMode = playMode,
-                    ContentType = b.ContentType,
-                    OrganizationId = b.OrganizationId,
-                    FacilityId = b.FacilityId,
-                    FacilityName = fName,
-                    ApprovedAt = b.ApprovedAt,
-                    ApprovedBy = b.ApprovedBy,
-                    CreatedBy = b.CreatedBy,
-                    CreatedByName = createdByName,
-                    CreatedAt = b.CreatedAt,
-                    TotalSchedules = b.TotalSchedules,
-                    BroadcastForm = broadcastForm,
-                    BroadcastTypeDisplay = broadcastTypeDisplay,
-                    BroadcastDates = broadcastDates,
-                    BroadcastTimes = broadcastTimes,
-                    CanEdit = false,
-                    CanDelete = b.Status == "Chờ duyệt" || b.Status == "Từ chối duyệt" || b.Status == "Đã hủy",
-                    CanApprove = b.Status == "Chờ duyệt",
-                    CanReject = b.Status == "Chờ duyệt",
-                    CanCancel = b.Status == "Chưa phát" || b.Status == "Sắp tới lịch" || b.Status == "Đang phát" || b.Status == "Chờ phát" || b.Status == "Tạm ngưng" || b.Status == "Đã duyệt",
-                    CanPause = b.Status == "Đang phát" && !isPriority,
-                    CanResume = b.Status == "Tạm ngưng" && !isPriority,
-                    IsFromParent = false
-                };
-            }).ToList();
-
-            var pagedResult = PagedResult<BroadcastListResponseDto>.Create(items, totalCount, pageIndex, pageSize);
-            return ApiResponse<PagedResult<BroadcastListResponseDto>>.Ok(pagedResult);
-        }
-
-        // =========================================================
-        // USR-BRD-11: XEM CHI TIẾT BẢN TIN CỦA CƠ SỞ CON
-        // =========================================================
-        public async Task<ApiResponse<BroadcastDetailResponseDto>> GetSubFacilityBroadcastDetailAsync(
-            Guid parentFacilityId,
-            Guid broadcastId)
-        {
-            var subFacilityIds = await GetAllSubFacilityIdsAsync(parentFacilityId);
-            var broadcast = await _context.Broadcasts
-                .AsNoTracking()
-                .FirstOrDefaultAsync(b => b.Id == broadcastId && !b.IsDeleted);
-
-            if (broadcast == null)
-            {
-                return ApiResponse<BroadcastDetailResponseDto>.Fail("Không tìm thấy bản tin!");
-            }
-
-            if (!subFacilityIds.Contains(broadcast.FacilityId))
-            {
-                return ApiResponse<BroadcastDetailResponseDto>.Fail("Bản tin không thuộc cơ sở con trực thuộc của bạn!");
-            }
-
-            return await GetByIdAsync(broadcastId, parentFacilityId);
-        }
-
-        // =========================================================
-        // QUẢN LÝ LỊCH PHÁT (BROADCAST SCHEDULES)
-        // =========================================================
-
-        public async Task<ApiResponse<List<BroadcastScheduleResponseDto>>> GetSchedulesAsync(Guid broadcastId)
-        {
-            var schedules = await _context.BroadcastSchedules
-                .AsNoTracking()
-                .Where(s => s.BroadcastId == broadcastId && !s.IsDeleted)
-                .Include(s => s.TimeSlots.Where(t => !t.IsDeleted))
-                .Include(s => s.BroadcastDevices.Where(bd => !bd.IsDeleted))
-                .ToListAsync();
-
-            var broadcast = await _context.Broadcasts.AsNoTracking().FirstOrDefaultAsync(b => b.Id == broadcastId);
-            int playlistDuration = 0;
-            if (broadcast?.PlaylistId.HasValue == true)
-            {
-                var pl = await _context.Playlists.AsNoTracking().FirstOrDefaultAsync(p => p.Id == broadcast.PlaylistId.Value);
-                playlistDuration = pl?.TotalDurationSeconds ?? 0;
-            }
-
-            var deviceIds = schedules.SelectMany(s => s.BroadcastDevices).Select(bd => bd.DeviceId).Distinct().ToList();
-            var devicesMap = await _context.Devices
-                .AsNoTracking()
-                .Where(d => deviceIds.Contains(d.Id))
-                .ToDictionaryAsync(d => d.Id, d => (d.DeviceName, d.DeviceCode));
-
-            var result = schedules.Select(s => new BroadcastScheduleResponseDto
-            {
-                Id = s.Id,
-                BroadcastId = s.BroadcastId,
-                StartDate = s.StartDate,
-                EndDate = s.EndDate,
-                RepeatType = s.RepeatType,
-                RepeatDays = s.RepeatDays,
-                IsLocked = s.IsLocked,
-                TimeSlots = s.TimeSlots.Select(t =>
-                {
-                    int repCount = 1;
-                    if (playlistDuration > 0 && t.DurationSeconds > 0)
-                    {
-                        repCount = Math.Max(1, (int)Math.Round((double)t.DurationSeconds / playlistDuration));
-                    }
-                    return new BroadcastTimeSlotResponseDto
-                    {
-                        Id = t.Id,
-                        BroadcastScheduleId = t.BroadcastScheduleId,
-                        StartTime = t.StartTime,
-                        EndTime = t.EndTime,
-                        DurationSeconds = t.DurationSeconds,
-                        RepeatCount = repCount
-                    };
-                }).ToList(),
-                Devices = s.BroadcastDevices.Select(bd => new BroadcastDeviceResponseDto
-                {
-                    Id = bd.Id,
-                    BroadcastScheduleId = bd.BroadcastScheduleId,
-                    DeviceId = bd.DeviceId,
-                    DeviceName = devicesMap.TryGetValue(bd.DeviceId, out var dInfo) ? dInfo.DeviceName : null,
-                    DeviceCode = dInfo.DeviceCode,
-                    DeviceStatus = bd.DeviceStatus,
-                    IsPreempted = bd.IsPreempted,
-                    PreemptedByBroadcastId = bd.PreemptedByBroadcastId
-                }).ToList()
-            }).ToList();
-
-            return ApiResponse<List<BroadcastScheduleResponseDto>>.Ok(result);
-        }
-
-        public async Task<ApiResponse<BroadcastScheduleResponseDto>> AddScheduleAsync(Guid broadcastId, CreateBroadcastScheduleDto dto)
-        {
-            var broadcast = await _context.Broadcasts.FirstOrDefaultAsync(b => b.Id == broadcastId && !b.IsDeleted);
-            if (broadcast == null)
-            {
-                return ApiResponse<BroadcastScheduleResponseDto>.Fail("Không tìm thấy bản tin!");
-            }
-
-            bool isPriority = broadcast.Priority == 1 || broadcast.BroadcastType == "Ưu tiên" || broadcast.BroadcastType == "Khẩn cấp";
-
-            if (dto.EndDate < dto.StartDate)
-            {
-                return ApiResponse<BroadcastScheduleResponseDto>.Fail("Ngày kết thúc phát phải lớn hơn hoặc bằng ngày bắt đầu!");
-            }
-
-            // KIỂM TRA QUY TẮC: Bản tin thường không được phép phát qua ngày
-            if (!isPriority)
-            {
-                if (dto.StartDate.Date != dto.EndDate.Date)
-                {
-                    return ApiResponse<BroadcastScheduleResponseDto>.Fail(
-                        $"Bản tin thường không được phép phát qua ngày (Từ {dto.StartDate:yyyy-MM-dd} đến {dto.EndDate:yyyy-MM-dd}). Chỉ bản tin ưu tiên mới được phép phát qua ngày!");
-                }
-
-                if (dto.TimeSlots != null)
-                {
-                    foreach (var slot in dto.TimeSlots)
-                    {
-                        if (slot.EndTime <= slot.StartTime)
-                        {
-                            return ApiResponse<BroadcastScheduleResponseDto>.Fail(
-                                $"Bản tin thường không được cấu hình khung giờ phát qua đêm hoặc giờ kết thúc nhỏ hơn/bằng giờ bắt đầu ({slot.StartTime} - {slot.EndTime})!");
-                        }
-                    }
-                }
-            }
-
-            int playlistDuration = 0;
-            if (broadcast.ContentType == "Playlist" && broadcast.PlaylistId.HasValue)
-            {
-                var pl = await _context.Playlists.AsNoTracking().FirstOrDefaultAsync(p => p.Id == broadcast.PlaylistId.Value);
-                playlistDuration = pl?.TotalDurationSeconds ?? 0;
-            }
-
-            var schedule = new BroadcastSchedule
-            {
-                BroadcastId = broadcastId,
-                StartDate = dto.StartDate,
-                EndDate = dto.EndDate,
-                RepeatType = string.IsNullOrWhiteSpace(dto.RepeatType) ? "Không lặp" : dto.RepeatType.Trim(),
-                RepeatDays = dto.RepeatDays,
-                CreatedAt = DateTimeOffset.UtcNow
-            };
-
-            if (dto.TimeSlots != null)
-            {
-                foreach (var ts in dto.TimeSlots)
-                {
-                    int repCount = ts.RepeatCount > 0 ? ts.RepeatCount : 1;
-                    int duration;
-                    if (broadcast.ContentType == "Playlist" && playlistDuration > 0)
-                    {
-                        duration = playlistDuration * repCount;
-                    }
-                    else
-                    {
-                        duration = ts.DurationSeconds > 0
-                            ? ts.DurationSeconds * repCount
-                            : (int)(ts.EndTime - ts.StartTime).TotalSeconds * repCount;
-                    }
-
-                    schedule.TimeSlots.Add(new BroadcastTimeSlot
-                    {
-                        BroadcastScheduleId = schedule.Id,
-                        StartTime = ts.StartTime,
-                        EndTime = ts.EndTime,
-                        DurationSeconds = Math.Max(0, duration),
-                        CreatedAt = DateTimeOffset.UtcNow
-                    });
-                }
-            }
-
-            if (dto.DeviceIds != null)
-            {
-                foreach (var devId in dto.DeviceIds.Distinct())
-                {
-                    schedule.BroadcastDevices.Add(new BroadcastDevice
-                    {
-                        BroadcastScheduleId = schedule.Id,
-                        DeviceId = devId,
-                        DeviceStatus = "Chờ phát",
-                        CreatedAt = DateTimeOffset.UtcNow
-                    });
-                }
-            }
-
-            _context.BroadcastSchedules.Add(schedule);
-            await _context.SaveChangesAsync();
-
-            var schedulesRes = await GetSchedulesAsync(broadcastId);
-            var created = schedulesRes.Data?.FirstOrDefault(s => s.Id == schedule.Id);
-            return ApiResponse<BroadcastScheduleResponseDto>.Ok(created!, "Thêm lịch phát thành công!");
-        }
-
-        public async Task<ApiResponse<BroadcastScheduleResponseDto>> UpdateScheduleAsync(Guid scheduleId, UpdateBroadcastScheduleDto dto)
-        {
-            var schedule = await _context.BroadcastSchedules
-                .Include(s => s.TimeSlots)
-                .Include(s => s.BroadcastDevices)
-                .FirstOrDefaultAsync(s => s.Id == scheduleId && !s.IsDeleted);
-
-            if (schedule == null)
-            {
-                return ApiResponse<BroadcastScheduleResponseDto>.Fail("Không tìm thấy lịch phát!");
-            }
-
-            if (schedule.IsLocked)
-            {
-                return ApiResponse<BroadcastScheduleResponseDto>.Fail("Lịch phát đã bị khóa (bản tin đang phát), không thể chỉnh sửa!");
-            }
-
-            var broadcast = await _context.Broadcasts.AsNoTracking().FirstOrDefaultAsync(b => b.Id == schedule.BroadcastId);
-            bool isPriority = broadcast != null && (broadcast.Priority == 1 || broadcast.BroadcastType == "Ưu tiên" || broadcast.BroadcastType == "Khẩn cấp");
-
-            if (dto.EndDate < dto.StartDate)
-            {
-                return ApiResponse<BroadcastScheduleResponseDto>.Fail("Ngày kết thúc phát phải lớn hơn hoặc bằng ngày bắt đầu!");
-            }
-
-            if (!isPriority)
-            {
-                if (dto.StartDate.Date != dto.EndDate.Date)
-                {
-                    return ApiResponse<BroadcastScheduleResponseDto>.Fail(
-                        $"Bản tin thường không được phép phát qua ngày (Từ {dto.StartDate:yyyy-MM-dd} đến {dto.EndDate:yyyy-MM-dd}). Chỉ bản tin ưu tiên mới được phép phát qua ngày!");
-                }
-
-                if (dto.TimeSlots != null)
-                {
-                    foreach (var slot in dto.TimeSlots)
-                    {
-                        if (slot.EndTime <= slot.StartTime)
-                        {
-                            return ApiResponse<BroadcastScheduleResponseDto>.Fail(
-                                $"Bản tin thường không được cấu hình khung giờ phát qua đêm hoặc giờ kết thúc nhỏ hơn/bằng giờ bắt đầu ({slot.StartTime} - {slot.EndTime})!");
-                        }
-                    }
-                }
-            }
-
-            int playlistDuration = 0;
-            if (broadcast?.ContentType == "Playlist" && broadcast.PlaylistId.HasValue)
-            {
-                var pl = await _context.Playlists.AsNoTracking().FirstOrDefaultAsync(p => p.Id == broadcast.PlaylistId.Value);
-                playlistDuration = pl?.TotalDurationSeconds ?? 0;
-            }
-
-            schedule.StartDate = dto.StartDate;
-            schedule.EndDate = dto.EndDate;
-            schedule.RepeatType = string.IsNullOrWhiteSpace(dto.RepeatType) ? "Không lặp" : dto.RepeatType.Trim();
-            schedule.RepeatDays = dto.RepeatDays;
-            schedule.UpdatedAt = DateTimeOffset.UtcNow;
-
-            var now = DateTimeOffset.UtcNow;
-            foreach (var ts in schedule.TimeSlots)
-            {
-                ts.IsDeleted = true;
-                ts.UpdatedAt = now;
-            }
-
-            if (dto.TimeSlots != null)
-            {
-                foreach (var ts in dto.TimeSlots)
-                {
-                    int repCount = ts.RepeatCount > 0 ? ts.RepeatCount : 1;
-                    int duration;
-                    if (broadcast?.ContentType == "Playlist" && playlistDuration > 0)
-                    {
-                        duration = playlistDuration * repCount;
-                    }
-                    else
-                    {
-                        duration = ts.DurationSeconds > 0
-                            ? ts.DurationSeconds * repCount
-                            : (int)(ts.EndTime - ts.StartTime).TotalSeconds * repCount;
-                    }
-
-                    schedule.TimeSlots.Add(new BroadcastTimeSlot
-                    {
-                        BroadcastScheduleId = schedule.Id,
-                        StartTime = ts.StartTime,
-                        EndTime = ts.EndTime,
-                        DurationSeconds = Math.Max(0, duration),
-                        CreatedAt = now
-                    });
-                }
-            }
-
-            foreach (var bd in schedule.BroadcastDevices)
-            {
-                bd.IsDeleted = true;
-                bd.UpdatedAt = now;
-            }
-
-            if (dto.DeviceIds != null)
-            {
-                foreach (var devId in dto.DeviceIds.Distinct())
-                {
-                    schedule.BroadcastDevices.Add(new BroadcastDevice
-                    {
-                        BroadcastScheduleId = schedule.Id,
-                        DeviceId = devId,
-                        DeviceStatus = "Chờ phát",
-                        CreatedAt = now
-                    });
-                }
-            }
-
-            await _context.SaveChangesAsync();
-
-            var schedulesRes = await GetSchedulesAsync(schedule.BroadcastId);
-            var updated = schedulesRes.Data?.FirstOrDefault(s => s.Id == schedule.Id);
-            return ApiResponse<BroadcastScheduleResponseDto>.Ok(updated!, "Cập nhật lịch phát thành công!");
-        }
-
-        public async Task<ApiResponse<bool>> DeleteScheduleAsync(Guid scheduleId)
-        {
-            var schedule = await _context.BroadcastSchedules
-                .Include(s => s.TimeSlots)
-                .Include(s => s.BroadcastDevices)
-                .FirstOrDefaultAsync(s => s.Id == scheduleId && !s.IsDeleted);
-
-            if (schedule == null)
-            {
-                return ApiResponse<bool>.Fail("Không tìm thấy lịch phát!");
-            }
-
-            if (schedule.IsLocked)
-            {
-                return ApiResponse<bool>.Fail("Lịch phát đã bị khóa (bản tin đang phát), không thể xóa!");
-            }
-
-            var now = DateTimeOffset.UtcNow;
-            schedule.IsDeleted = true;
-            schedule.UpdatedAt = now;
-
-            foreach (var ts in schedule.TimeSlots)
-            {
-                ts.IsDeleted = true;
-                ts.UpdatedAt = now;
-            }
-
-            foreach (var bd in schedule.BroadcastDevices)
-            {
-                bd.IsDeleted = true;
-                bd.UpdatedAt = now;
-            }
-
-            await _context.SaveChangesAsync();
-            return ApiResponse<bool>.Ok(true, "Xóa lịch phát thành công!");
-        }
-
-        // =========================================================
-        // THUẬT TOÁN QUÉT TRÙNG LỊCH (CONFLICT ENGINE - ISSUE #14, #15)
-        // Quét giao cắt thời gian giữa các khung giờ và chu kỳ lặp
-        // =========================================================
-        private async Task<ConflictCheckResultDto> CheckConflictEngineAsync(
-            Guid organizationId,
-            Guid facilityId,
-            List<Guid> targetDeviceIds,
-            DateTimeOffset startDate,
-            DateTimeOffset endDate,
-            string? repeatType,
-            string? repeatDays,
-            List<CreateBroadcastTimeSlotDto> newTimeSlots,
-            Guid? excludeBroadcastId,
-            Guid? excludeScheduleId)
-        {
-            var result = new ConflictCheckResultDto();
-            var broadcastMode = await GetBroadcastModeAsync(organizationId);
-            result.BroadcastMode = broadcastMode;
-
-            var facility = await _context.Facilities.AsNoTracking().FirstOrDefaultAsync(f => f.Id == facilityId);
-            result.FacilityName = facility?.FacilityName;
-
-            if (!targetDeviceIds.Any() || !newTimeSlots.Any())
-            {
-                result.SummaryMessage = "Không có thiết bị hoặc khung giờ nào được chọn để quét trùng lịch!";
-                return result;
-            }
-
-            var activeStatuses = new[] { "Chưa phát", "Sắp tới lịch", "Đang phát", "Chờ phát", "Tạm ngưng", "Đã duyệt" };
-
-            // Tìm các lịch phát trong CSDL có khoảng ngày giao nhau: (sch.StartDate.Date <= endDate.Date && sch.EndDate.Date >= startDate.Date)
-            var existingSchedulesQuery = _context.BroadcastSchedules
-                .AsNoTracking()
-                .Where(s => !s.IsDeleted &&
-                            s.BroadcastId != (excludeBroadcastId ?? Guid.Empty) &&
-                            (!excludeScheduleId.HasValue || s.Id != excludeScheduleId.Value) &&
-                            s.StartDate.Date <= endDate.Date &&
-                            s.EndDate.Date >= startDate.Date)
-                .Join(_context.Broadcasts.Where(b => !b.IsDeleted &&
-                                                     b.OrganizationId == organizationId &&
-                                                     activeStatuses.Contains(b.Status)),
-                      s => s.BroadcastId,
-                      b => b.Id,
-                      (s, b) => new { Schedule = s, Broadcast = b });
-
-            var existingSchedules = await existingSchedulesQuery
-                .Select(x => new
-                {
-                    x.Schedule.Id,
-                    x.Schedule.BroadcastId,
-                    x.Broadcast.BroadcastCode,
-                    x.Broadcast.BroadcastName,
-                    x.Broadcast.BroadcastType,
-                    x.Broadcast.Priority,
-                    x.Broadcast.FacilityId,
-                    x.Schedule.StartDate,
-                    x.Schedule.EndDate,
-                    x.Schedule.RepeatType,
-                    x.Schedule.RepeatDays,
-                    TimeSlots = x.Schedule.TimeSlots.Where(t => !t.IsDeleted).Select(t => new { t.StartTime, t.EndTime }).ToList(),
-                    DeviceIds = x.Schedule.BroadcastDevices.Where(d => !d.IsDeleted && !d.IsPreempted).Select(d => d.DeviceId).ToList()
-                })
-                .ToListAsync();
-
-            if (!existingSchedules.Any())
-            {
-                result.HasConflict = false;
-                result.SummaryMessage = "Không phát hiện xung đột lịch phát nào. Lịch phát sóng sẵn sàng!";
-                return result;
-            }
-
-            var devicesMap = await _context.Devices
-                .AsNoTracking()
-                .Where(d => targetDeviceIds.Contains(d.Id))
-                .ToDictionaryAsync(d => d.Id, d => (d.DeviceName, d.DeviceCode));
-
-            var conflictingItems = new List<ConflictingBroadcastItemDto>();
-
-            foreach (var sch in existingSchedules)
-            {
-                // Nếu chế độ phát theo cơ sở: nếu schedule cũ không gán thiết bị cụ thể thì xem như phát toàn cơ sở
-                List<Guid> overlappingDevices;
-                if (broadcastMode == "Phát theo cơ sở")
-                {
-                    overlappingDevices = sch.DeviceIds.Any()
-                        ? targetDeviceIds.Intersect(sch.DeviceIds).ToList()
-                        : targetDeviceIds.ToList();
-                }
-                else
-                {
-                    overlappingDevices = targetDeviceIds.Intersect(sch.DeviceIds).ToList();
-                }
-
-                if (!overlappingDevices.Any()) continue;
-
-                // QUÉT GIAO CẮT CHU KỲ LẶP (REPEAT RULE INTERSECTION)
-                var rangeStart = startDate.Date > sch.StartDate.Date ? startDate.Date : sch.StartDate.Date;
-                var rangeEnd = endDate.Date < sch.EndDate.Date ? endDate.Date : sch.EndDate.Date;
-
-                bool hasIntersection = false;
-                DateTimeOffset? nearestConflictTime = null;
-                int nearestConflictDurationMinutes = 0;
-                TimeSpan matchedSlotStartTime = TimeSpan.Zero;
-                TimeSpan matchedSlotEndTime = TimeSpan.Zero;
-
-                for (var d = rangeStart; d <= rangeEnd; d = d.AddDays(1))
-                {
-                    var currentDateOffset = new DateTimeOffset(d, startDate.Offset);
-
-                    // Kiểm tra xem ngày d có thỏa mãn đồng thời chu kỳ lặp của cả 2 lịch
-                    if (IsDateMatchingRepeatRule(repeatType, repeatDays, currentDateOffset) &&
-                        IsDateMatchingRepeatRule(sch.RepeatType, sch.RepeatDays, currentDateOffset))
-                    {
-                        foreach (var newSlot in newTimeSlots)
-                        {
-                            foreach (var existSlot in sch.TimeSlots)
-                            {
-                                // Công thức giao cắt khung giờ: (NewStart < ExistEnd) && (NewEnd > ExistStart)
-                                if (newSlot.StartTime < existSlot.EndTime && newSlot.EndTime > existSlot.StartTime)
-                                {
-                                    hasIntersection = true;
-                                    var conflictStart = newSlot.StartTime > existSlot.StartTime ? newSlot.StartTime : existSlot.StartTime;
-                                    var conflictEnd = newSlot.EndTime < existSlot.EndTime ? newSlot.EndTime : existSlot.EndTime;
-                                    var conflictDuration = (int)(conflictEnd - conflictStart).TotalMinutes;
-                                    var conflictTime = new DateTimeOffset(d.Add(conflictStart), startDate.Offset);
-
-                                    if (!nearestConflictTime.HasValue || conflictTime < nearestConflictTime.Value)
-                                    {
-                                        nearestConflictTime = conflictTime;
-                                        nearestConflictDurationMinutes = Math.Max(1, conflictDuration);
-                                        matchedSlotStartTime = existSlot.StartTime;
-                                        matchedSlotEndTime = existSlot.EndTime;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (hasIntersection && nearestConflictTime.HasValue)
-                {
-                    foreach (var devId in overlappingDevices)
-                    {
-                        devicesMap.TryGetValue(devId, out var devInfo);
-
-                        conflictingItems.Add(new ConflictingBroadcastItemDto
-                        {
-                            BroadcastId = sch.BroadcastId,
-                            BroadcastCode = sch.BroadcastCode,
-                            BroadcastName = sch.BroadcastName,
-                            BroadcastType = sch.BroadcastType,
-                            Priority = sch.Priority,
-                            DeviceId = devId,
-                            DeviceName = devInfo.DeviceName,
-                            DeviceCode = devInfo.DeviceCode,
-                            FacilityName = facility?.FacilityName,
-                            StartTime = matchedSlotStartTime,
-                            EndTime = matchedSlotEndTime,
-                            ConflictStartDate = rangeStart,
-                            ConflictEndDate = rangeEnd,
-                            ConflictDurationMinutes = nearestConflictDurationMinutes,
-                            NearestConflictTime = nearestConflictTime,
-                            NearestConflictDurationMinutes = nearestConflictDurationMinutes
-                        });
-                    }
-                }
-            }
-
-            if (!conflictingItems.Any())
-            {
-                result.HasConflict = false;
-                result.SummaryMessage = "Không phát hiện xung đột lịch phát nào. Lịch phát sóng sẵn sàng!";
-                return result;
-            }
-
-            result.HasConflict = true;
-            result.ConflictingBroadcasts = conflictingItems;
-
-            var distinctBroadcastNames = conflictingItems.Select(c => c.BroadcastName).Distinct().ToList();
-            result.TotalConflictingBroadcasts = distinctBroadcastNames.Count;
-
-            // Xây dựng chuỗi thông báo theo yêu cầu:
-            // 1. Chế độ Theo cơ sở: trả về tên cơ sở chứa thiết bị trùng lịch (ví dụ cơ sở có 4 thiết bị phát 4 bản tin khác nhau thì báo trùng cả 4 bản tin)
-            if (broadcastMode == "Phát theo cơ sở")
-            {
-                var distinctDeviceCount = conflictingItems.Select(c => c.DeviceId).Distinct().Count();
-                result.SummaryMessage = $"Cơ sở '{facility?.FacilityName ?? "Chỉ định"}' có {distinctDeviceCount} thiết bị trùng lịch phát với {distinctBroadcastNames.Count} bản tin: " +
-                                        $"{string.Join(", ", distinctBroadcastNames.Select(n => $"'{n}'"))}. " +
-                                        $"Vui lòng kiểm tra lại khung giờ hoặc sử dụng nút [Ghi đè]!";
-            }
-            // 2. Chế độ Theo thiết bị: trả về tên thiết bị có lịch trùng, kèm thời điểm và thời lượng trùng gần nhất
-            else
-            {
-                var groupedByDevice = conflictingItems
-                    .GroupBy(c => new { c.DeviceId, c.DeviceName, c.DeviceCode })
-                    .Select(g =>
-                    {
-                        var earliest = g.OrderBy(x => x.NearestConflictTime).First();
-                        var bNames = string.Join(", ", g.Select(x => $"'{x.BroadcastName}'").Distinct());
-                        return $"Thiết bị '{g.Key.DeviceName ?? g.Key.DeviceCode}' trùng với {g.Select(x => x.BroadcastId).Distinct().Count()} bản tin ({bNames}) lúc {earliest.NearestConflictTime:dd/MM/yyyy HH:mm} (thời lượng trùng: {earliest.NearestConflictDurationMinutes} phút)";
-                    })
-                    .ToList();
-
-                result.SummaryMessage = $"Phát hiện trùng lịch trên các thiết bị: {string.Join("; ", groupedByDevice)}. " +
-                                        $"Vui lòng kiểm tra lại khung giờ hoặc sử dụng nút [Ghi đè]!";
-            }
-
-            return result;
+                UserId = actorId,
+                EntityName = nameof(Broadcast),
+                EntityId = broadcast.Id.ToString(),
+                Action = action,
+                OldValueJson = before,
+                NewValueJson = after,
+                SizeInBytes = Encoding.UTF8.GetByteCount(before ?? "") + Encoding.UTF8.GetByteCount(after ?? "")
+            });
         }
 
         /// <summary>
-        /// Kiểm tra 4 kiểu chu kỳ lặp:
-        /// 1. "Không lặp": chỉ phát trong khoảng StartDate - EndDate
-        /// 2. "Lặp hàng ngày" / "Hàng ngày": lặp tất cả các ngày
-        /// 3. "Lặp theo tuần" / "Theo tuần" vào các thứ (2,3,4,5,6,7,CN)
-        /// 4. "Lặp theo tháng" / "Theo tháng" vào các ngày cụ thể (1,15,28)
+        /// Gửi cho Approver/Administrator của cơ sở và cả quản trị cấp tổ chức (FacilityId null),
+        /// so sánh vai trò không phân biệt hoa thường, không gửi cho chính người tạo.
         /// </summary>
-        public static bool IsDateMatchingRepeatRule(string? repeatType, string? repeatDays, DateTimeOffset date)
+        private async Task NotifyApproversAsync(Broadcast broadcast, string creatorName, Guid creatorId)
         {
-            var type = repeatType?.Trim() ?? "Không lặp";
+            var recipients = await (
+                from user in _context.Users
+                join userRole in _context.UserRoles on user.Id equals userRole.UserId
+                join role in _context.Roles on userRole.RoleId equals role.Id
+                where user.OrganizationId == broadcast.OrganizationId &&
+                      (user.FacilityId == broadcast.FacilityId || user.FacilityId == null) &&
+                      user.Id != creatorId &&
+                      user.IsActive && !user.IsDeleted && !userRole.IsDeleted && !role.IsDeleted &&
+                      (role.RoleCode.ToUpper() == "APPROVER" || role.RoleCode.ToUpper() == "ADMINISTRATOR")
+                select user.Id).Distinct().ToListAsync();
 
-            if (type.Equals("Không lặp", StringComparison.OrdinalIgnoreCase))
-                return true;
-
-            if (type.Equals("Hàng ngày", StringComparison.OrdinalIgnoreCase) ||
-                type.Equals("Lặp hàng ngày", StringComparison.OrdinalIgnoreCase))
-                return true;
-
-            if (type.Equals("Theo tuần", StringComparison.OrdinalIgnoreCase) ||
-                type.Equals("Lặp theo tuần", StringComparison.OrdinalIgnoreCase))
-            {
-                if (string.IsNullOrWhiteSpace(repeatDays))
-                    return true;
-
-                var dayOfWeek = date.DayOfWeek;
-                var vnDayCode = dayOfWeek switch
-                {
-                    DayOfWeek.Monday => "2",
-                    DayOfWeek.Tuesday => "3",
-                    DayOfWeek.Wednesday => "4",
-                    DayOfWeek.Thursday => "5",
-                    DayOfWeek.Friday => "6",
-                    DayOfWeek.Saturday => "7",
-                    DayOfWeek.Sunday => "CN",
-                    _ => ""
-                };
-
-                var days = repeatDays.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-                return days.Contains(vnDayCode, StringComparer.OrdinalIgnoreCase) ||
-                       days.Contains(dayOfWeek.ToString(), StringComparer.OrdinalIgnoreCase);
-            }
-
-            if (type.Equals("Theo tháng", StringComparison.OrdinalIgnoreCase) ||
-                type.Equals("Lặp theo tháng", StringComparison.OrdinalIgnoreCase))
-            {
-                if (string.IsNullOrWhiteSpace(repeatDays))
-                    return true;
-
-                var dayOfMonth = date.Day.ToString();
-                var days = repeatDays.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-                return days.Contains(dayOfMonth);
-            }
-
-            return true;
+            foreach (var recipient in recipients)
+                BroadcastNotifications.Add(_context, broadcast, recipient, "NTF-07", "Bản tin cần phê duyệt",
+                    $"Bản tin {broadcast.BroadcastName} được tạo bởi {creatorName} cần được phê duyệt.");
         }
 
-        private async Task<string> GetBroadcastModeAsync(Guid organizationId)
+        private async Task NotifyCreatorAsync(Broadcast broadcast, Guid? actorId, bool approved)
         {
-            var setting = await _context.SystemSettings
-                .AsNoTracking()
-                .FirstOrDefaultAsync(s => s.OrganizationId == organizationId && s.SettingKey == KEY_BROADCAST_MODE && !s.IsDeleted);
-
-            return setting?.SettingValue ?? "Phát theo cơ sở";
-        }
-
-        /// <summary>
-        /// Kiểm tra xem cơ sở cha có đang ghi đè lên các bản tin của cơ sở con hay không
-        /// </summary>
-        private async Task<bool> IsParentOverridingChildBroadcastsAsync(Guid parentFacilityId, List<Guid> conflictingBroadcastIds)
-        {
-            if (!conflictingBroadcastIds.Any()) return false;
-
-            var subFacilityIds = await GetAllSubFacilityIdsAsync(parentFacilityId);
-            if (!subFacilityIds.Any()) return false;
-
-            var conflictingFacilityIds = await _context.Broadcasts
-                .AsNoTracking()
-                .Where(b => conflictingBroadcastIds.Contains(b.Id) && !b.IsDeleted)
-                .Select(b => b.FacilityId)
-                .Distinct()
-                .ToListAsync();
-
-            // Nếu tất cả các bản tin bị đè đều thuộc các cơ sở con trực thuộc/gián tiếp của parentFacilityId
-            return conflictingFacilityIds.All(fid => subFacilityIds.Contains(fid));
-        }
-
-        /// <summary>
-        /// Xử lý ghi đè và gửi thông báo NTF-09 cho người tạo bản tin bị đè
-        /// </summary>
-        private async Task PreemptAndNotifyOverwrittenBroadcastsAsync(Broadcast currentBroadcast, List<Guid> conflictingBroadcastIds)
-        {
-            if (!conflictingBroadcastIds.Any()) return;
-
-            var targetDeviceIds = currentBroadcast.Schedules
-                .SelectMany(s => s.BroadcastDevices)
-                .Select(bd => bd.DeviceId)
-                .Distinct()
-                .ToList();
-
-            if (!targetDeviceIds.Any())
-            {
-                targetDeviceIds = await _context.Devices
-                    .AsNoTracking()
-                    .Where(d => d.FacilityId == currentBroadcast.FacilityId && !d.IsDeleted)
-                    .Select(d => d.Id)
-                    .ToListAsync();
-            }
-
-            var conflictingDevices = await _context.BroadcastDevices
-                .Where(bd => !bd.IsDeleted &&
-                             targetDeviceIds.Contains(bd.DeviceId) &&
-                             !bd.IsPreempted &&
-                             _context.BroadcastSchedules.Any(s => s.Id == bd.BroadcastScheduleId &&
-                                                                 conflictingBroadcastIds.Contains(s.BroadcastId) &&
-                                                                 !s.IsDeleted))
-                .ToListAsync();
-
-            var now = DateTimeOffset.UtcNow;
-            foreach (var bd in conflictingDevices)
-            {
-                bd.IsPreempted = true;
-                bd.PreemptedByBroadcastId = currentBroadcast.Id;
-                bd.DeviceStatus = "Tạm ngưng";
-                bd.UpdatedAt = now;
-            }
-
-            // GỬI THÔNG BÁO NTF-09 CHO NGƯỜI TẠO BẢN TIN BỊ ĐÈ
-            var overwrittenBroadcasts = await _context.Broadcasts
-                .Where(b => conflictingBroadcastIds.Contains(b.Id) && !b.IsDeleted)
-                .ToListAsync();
-
-            foreach (var ob in overwrittenBroadcasts)
-            {
-                if (ob.CreatedBy.HasValue)
-                {
-                    var notification = new SystemNotification
-                    {
-                        Id = Guid.NewGuid(),
-                        OrganizationId = ob.OrganizationId,
-                        FacilityId = ob.FacilityId,
-                        Title = "Bản tin bị ghi đè phát sóng",
-                        Content = $"Bản tin '{ob.BroadcastName}' ({ob.BroadcastCode}) của bạn đã bị ghi đè phát sóng bởi bản tin '{currentBroadcast.BroadcastName}' ({currentBroadcast.BroadcastCode}).",
-                        NotificationType = "NTF-09",
-                        TargetUserId = ob.CreatedBy.Value,
-                        IsSent = true,
-                        SentAt = now,
-                        CreatedAt = now
-                    };
-                    _context.SystemNotifications.Add(notification);
-                }
-            }
-
-            // Gửi lệnh ngắt phát tới các thiết bị đang online nếu có SignalR connection
-            if (_connectionManager != null && _hubContext != null && _commandManager != null)
-            {
-                foreach (var devId in targetDeviceIds)
-                {
-                    if (_connectionManager.TryGetConnectionId(devId, out var connId) && !string.IsNullOrEmpty(connId))
-                    {
-                        try
-                        {
-                            var cmdId = Guid.NewGuid();
-                            _commandManager.RegisterCommand(cmdId, devId, "StopBroadcast", "Pending");
-                            await _hubContext.Clients.Client(connId).SendAsync("ReceiveCommand", new DeviceCommandEnvelope
-                            {
-                                CommandId = cmdId,
-                                DeviceId = devId,
-                                Type = "StopBroadcast",
-                                Payload = new
-                                {
-                                    reason = "PreemptedByOverwrite",
-                                    priorityBroadcastId = currentBroadcast.Id,
-                                    stoppedAt = now
-                                }
-                            });
-                            _commandManager.MarkSent(cmdId);
-                        }
-                        catch (Exception ex)
-                        {
-                            _logger?.LogWarning(ex, "Lỗi gửi lệnh dừng phát ngắt sóng tới thiết bị {DeviceId}", devId);
-                        }
-                    }
-                }
-            }
-
-            await _context.SaveChangesAsync();
-        }
-
-        // =========================================================
-        // TIỀN TRẢM / GHI ĐÈ THIẾT BỊ KHI CÓ BẢN TIN ƯU TIÊN HOẶC OVERWRITE = TRUE
-        // =========================================================
-        private async Task PreemptConflictingDevicesAsync(Guid currentBroadcastId)
-        {
-            var currentSchedules = await _context.BroadcastSchedules
-                .Where(s => s.BroadcastId == currentBroadcastId && !s.IsDeleted)
-                .Include(s => s.TimeSlots.Where(t => !t.IsDeleted))
-                .Include(s => s.BroadcastDevices.Where(bd => !bd.IsDeleted))
-                .ToListAsync();
-
-            if (!currentSchedules.Any()) return;
-
-            var currentBroadcast = await _context.Broadcasts.FirstOrDefaultAsync(b => b.Id == currentBroadcastId && !b.IsDeleted);
-            if (currentBroadcast == null) return;
-
-            var targetDeviceIds = currentSchedules.SelectMany(s => s.BroadcastDevices).Select(bd => bd.DeviceId).Distinct().ToList();
-
-            if (!targetDeviceIds.Any())
-            {
-                targetDeviceIds = await _context.Devices
-                    .AsNoTracking()
-                    .Where(d => d.FacilityId == currentBroadcast.FacilityId && !d.IsDeleted)
-                    .Select(d => d.Id)
-                    .ToListAsync();
-            }
-
-            var activeStatuses = new[] { "Chưa phát", "Sắp tới lịch", "Đang phát", "Chờ phát", "Tạm ngưng", "Đã duyệt" };
-            var conflictingScheduleIds = await _context.BroadcastSchedules
-                .Where(s => s.BroadcastId != currentBroadcastId && !s.IsDeleted &&
-                            _context.Broadcasts.Any(b => b.Id == s.BroadcastId && !b.IsDeleted && activeStatuses.Contains(b.Status)))
-                .Select(s => s.Id)
-                .ToListAsync();
-
-            var conflictingDevices = await _context.BroadcastDevices
-                .Where(bd => !bd.IsDeleted &&
-                             targetDeviceIds.Contains(bd.DeviceId) &&
-                             !bd.IsPreempted &&
-                             conflictingScheduleIds.Contains(bd.BroadcastScheduleId))
-                .ToListAsync();
-
-            var scheduleDict = await _context.BroadcastSchedules
-                .AsNoTracking()
-                .Where(s => conflictingScheduleIds.Contains(s.Id))
-                .ToDictionaryAsync(s => s.Id, s => (s.StartDate, s.EndDate));
-
-            var overwrittenBroadcastIds = new HashSet<Guid>();
-            var now = DateTimeOffset.UtcNow;
-
-            foreach (var curSch in currentSchedules)
-            {
-                foreach (var conf in conflictingDevices)
-                {
-                    if (scheduleDict.TryGetValue(conf.BroadcastScheduleId, out var schDates))
-                    {
-                        if (curSch.StartDate.Date <= schDates.EndDate.Date && curSch.EndDate.Date >= schDates.StartDate.Date)
-                        {
-                            conf.IsPreempted = true;
-                            conf.PreemptedByBroadcastId = currentBroadcastId;
-                            conf.DeviceStatus = "Tạm ngưng";
-                            conf.UpdatedAt = now;
-
-                            var bId = await _context.BroadcastSchedules
-                                .Where(s => s.Id == conf.BroadcastScheduleId)
-                                .Select(s => s.BroadcastId)
-                                .FirstOrDefaultAsync();
-                            if (bId != Guid.Empty)
-                            {
-                                overwrittenBroadcastIds.Add(bId);
-                            }
-                        }
-                    }
-                }
-            }
-
-            // GỬI THÔNG BÁO NTF-09 CHO NGƯỜI TẠO BẢN TIN BỊ ĐÈ
-            if (overwrittenBroadcastIds.Any())
-            {
-                var overwrittenBroadcasts = await _context.Broadcasts
-                    .Where(b => overwrittenBroadcastIds.Contains(b.Id) && !b.IsDeleted)
-                    .ToListAsync();
-
-                foreach (var ob in overwrittenBroadcasts)
-                {
-                    if (ob.CreatedBy.HasValue)
-                    {
-                        var notification = new SystemNotification
-                        {
-                            Id = Guid.NewGuid(),
-                            OrganizationId = ob.OrganizationId,
-                            FacilityId = ob.FacilityId,
-                            Title = "Bản tin bị ghi đè phát sóng",
-                            Content = $"Bản tin '{ob.BroadcastName}' ({ob.BroadcastCode}) của bạn đã bị ghi đè phát sóng bởi bản tin '{currentBroadcast.BroadcastName}' ({currentBroadcast.BroadcastCode}).",
-                            NotificationType = "NTF-09",
-                            TargetUserId = ob.CreatedBy.Value,
-                            IsSent = true,
-                            SentAt = now,
-                            CreatedAt = now
-                        };
-                        _context.SystemNotifications.Add(notification);
-                    }
-                }
-            }
-
-            // Gửi lệnh ngắt phát tới các thiết bị đang online nếu có SignalR connection
-            if (_connectionManager != null && _hubContext != null && _commandManager != null)
-            {
-                foreach (var devId in targetDeviceIds)
-                {
-                    if (_connectionManager.TryGetConnectionId(devId, out var connId) && !string.IsNullOrEmpty(connId))
-                    {
-                        try
-                        {
-                            var cmdId = Guid.NewGuid();
-                            _commandManager.RegisterCommand(cmdId, devId, "StopBroadcast", "Pending");
-                            await _hubContext.Clients.Client(connId).SendAsync("ReceiveCommand", new DeviceCommandEnvelope
-                            {
-                                CommandId = cmdId,
-                                DeviceId = devId,
-                                Type = "StopBroadcast",
-                                Payload = new
-                                {
-                                    reason = "PreemptedByPriorityBroadcast",
-                                    priorityBroadcastId = currentBroadcastId,
-                                    stoppedAt = now
-                                }
-                            });
-                            _commandManager.MarkSent(cmdId);
-                        }
-                        catch (Exception ex)
-                        {
-                            _logger?.LogWarning(ex, "Lỗi gửi lệnh dừng phát ngắt sóng tới thiết bị {DeviceId}", devId);
-                        }
-                    }
-                }
-            }
-
-            await _context.SaveChangesAsync();
-        }
-
-        private async Task SendStopCommandToDevicesAsync(Broadcast broadcast, string reason)
-        {
-            if (_connectionManager == null || _hubContext == null || _commandManager == null)
+            if (!broadcast.CreatedBy.HasValue)
                 return;
 
-            var deviceIds = broadcast.Schedules
-                .SelectMany(s => s.BroadcastDevices)
-                .Select(bd => bd.DeviceId)
-                .Distinct()
-                .ToList();
-
-            if (!deviceIds.Any())
-            {
-                deviceIds = await _context.Devices
-                    .AsNoTracking()
-                    .Where(d => d.FacilityId == broadcast.FacilityId && d.ActiveStatus && !d.IsDeleted)
-                    .Select(d => d.Id)
-                    .ToListAsync();
-            }
-
-            var now = DateTimeOffset.UtcNow;
-            foreach (var devId in deviceIds)
-            {
-                if (_connectionManager.TryGetConnectionId(devId, out var connId) && !string.IsNullOrEmpty(connId))
-                {
-                    try
-                    {
-                        var cmdId = Guid.NewGuid();
-                        _commandManager.RegisterCommand(cmdId, devId, "StopBroadcast", "Pending");
-                        await _hubContext.Clients.Client(connId).SendAsync("ReceiveCommand", new DeviceCommandEnvelope
-                        {
-                            CommandId = cmdId,
-                            DeviceId = devId,
-                            Type = "StopBroadcast",
-                            Payload = new
-                            {
-                                reason = reason,
-                                broadcastId = broadcast.Id,
-                                stoppedAt = now
-                            }
-                        });
-                        _commandManager.MarkSent(cmdId);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger?.LogWarning(ex, "Lỗi gửi lệnh dừng phát tới thiết bị {DeviceId}", devId);
-                    }
-                }
-            }
+            var actor = await ActorNameAsync(actorId);
+            var outcome = approved ? "phê duyệt" : "từ chối duyệt";
+            BroadcastNotifications.Add(_context, broadcast, broadcast.CreatedBy.Value, approved ? "NTF-06" : "NTF-08",
+                approved ? "Bản tin được phê duyệt" : "Bản tin bị từ chối duyệt",
+                $"Bản tin {broadcast.BroadcastName} đã được {outcome} bởi {actor}.");
         }
+
+        private async Task<string> ActorNameAsync(Guid? actorId) =>
+            await _context.Users.AsNoTracking().Where(user => user.Id == actorId)
+                .Select(user => user.FullName).FirstOrDefaultAsync() ?? "người dùng";
 
         private async Task<HashSet<Guid>> GetAncestorFacilityIdsAsync(Guid facilityId)
         {
+            var facilities = await GetOrganizationFacilitiesAsync(facilityId);
             var ancestors = new HashSet<Guid>();
-            var allFacilities = await _context.Facilities
-                .AsNoTracking()
-                .Where(f => !f.IsDeleted && f.IsActive)
-                .Select(f => new { f.Id, f.ParentId })
-                .ToListAsync();
-
-            var current = allFacilities.FirstOrDefault(f => f.Id == facilityId);
-            var parentId = current?.ParentId;
-            while (parentId.HasValue)
-            {
-                ancestors.Add(parentId.Value);
-                var p = allFacilities.FirstOrDefault(f => f.Id == parentId.Value);
-                parentId = p?.ParentId;
-            }
-
+            var current = facilityId;
+            while (facilities.TryGetValue(current, out var parentId) && parentId is Guid parent &&
+                parent != facilityId && facilities.ContainsKey(parent) && ancestors.Add(parent))
+                current = parent;
             return ancestors;
         }
 
         private async Task<List<Guid>> GetAllSubFacilityIdsAsync(Guid parentFacilityId)
         {
-            var allFacilities = await _context.Facilities
-                .AsNoTracking()
-                .Where(f => !f.IsDeleted && f.IsActive)
-                .Select(f => new { f.Id, f.ParentId })
-                .ToListAsync();
+            var facilities = await GetOrganizationFacilitiesAsync(parentFacilityId);
+            var children = facilities.Where(pair => pair.Value.HasValue)
+                .ToLookup(pair => pair.Value!.Value, pair => pair.Key);
+            var visited = new HashSet<Guid> { parentFacilityId };
+            var pending = new Queue<Guid>();
+            if (facilities.ContainsKey(parentFacilityId))
+                pending.Enqueue(parentFacilityId);
 
-            var result = new List<Guid>();
-            var childrenMap = allFacilities
-                .Where(f => f.ParentId.HasValue)
-                .GroupBy(f => f.ParentId!.Value)
-                .ToDictionary(g => g.Key, g => g.Select(x => x.Id).ToList());
-
-            var queue = new Queue<Guid>();
-            queue.Enqueue(parentFacilityId);
-
-            while (queue.TryDequeue(out var cur))
+            while (pending.TryDequeue(out var current))
             {
-                if (childrenMap.TryGetValue(cur, out var children))
-                {
-                    foreach (var c in children)
-                    {
-                        result.Add(c);
-                        queue.Enqueue(c);
-                    }
-                }
+                foreach (var child in children[current])
+                    if (visited.Add(child))
+                        pending.Enqueue(child);
             }
 
-            return result;
+            visited.Remove(parentFacilityId);
+            return visited.ToList();
         }
+
+        /// <summary>
+        /// Dựng cây cơ sở từ mọi cơ sở chưa xóa (kể cả đang tắt) để cơ sở con dưới một cơ sở trung gian bị tắt
+        /// vẫn thuộc cây phân cấp.
+        /// </summary>
+        private Task<Dictionary<Guid, Guid?>> GetOrganizationFacilitiesAsync(Guid facilityId) =>
+            _context.Facilities.AsNoTracking().Where(facility => !facility.IsDeleted &&
+                _context.Facilities.Any(root => root.Id == facilityId && !root.IsDeleted &&
+                    root.OrganizationId == facility.OrganizationId))
+                .ToDictionaryAsync(facility => facility.Id, facility => facility.ParentId);
     }
 }

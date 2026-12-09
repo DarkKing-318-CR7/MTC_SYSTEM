@@ -135,7 +135,8 @@ public sealed class MediaController : ControllerBase
                         b => b.Id,
                         (broadcastId, b) => b)
                     .AnyAsync(b => b.MediaId == media.Id ||
-                        (_context.PlaylistItems.Any(pi => pi.PlaylistId == b.PlaylistId && pi.MediaId == media.Id && !pi.IsDeleted)),
+                        _context.PlaylistItems.Any(pi => pi.PlaylistId == b.PlaylistId && pi.MediaId == media.Id && !pi.IsDeleted) ||
+                        _context.TemplateZones.Any(zone => zone.TemplateId == b.TemplateId && zone.MediaId == media.Id && !zone.IsDeleted),
                         cancellationToken);
 
                 if (!isAssigned)

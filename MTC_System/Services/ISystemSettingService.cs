@@ -1,4 +1,4 @@
- using System;
+using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using MTC_System.Common;
@@ -11,7 +11,10 @@ namespace MTC_System.Services
         /// <summary>
         /// Lấy toàn bộ cấu hình thuộc một tổ chức
         /// </summary>
-        Task<ApiResponse<List<SystemSettingResponseDto>>> GetByOrganizationAsync(Guid organizationId);
+        Task<ApiResponse<List<SystemSettingResponseDto>>> GetByOrganizationAsync(
+            Guid organizationId,
+            Guid? callerOrganizationId = null,
+            bool isSystemAdmin = false);
 
         /// <summary>
         /// Lấy thiết lập hệ thống (Chế độ tạo bản tin & Múi giờ).
@@ -20,7 +23,8 @@ namespace MTC_System.Services
         Task<ApiResponse<OrganizationBroadcastSettingDto>> GetBroadcastSettingAsync(
             Guid organizationId,
             Guid? requestingFacilityId = null,
-            bool isSystemAdmin = false);
+            bool isSystemAdmin = false,
+            Guid? callerOrganizationId = null);
 
         /// <summary>
         /// Cập nhật thiết lập hệ thống (Chế độ tạo bản tin & Múi giờ).
@@ -30,17 +34,18 @@ namespace MTC_System.Services
             Guid organizationId,
             OrganizationBroadcastSettingDto dto,
             Guid? requestingFacilityId = null,
-            bool isSystemAdmin = false);
+            bool isSystemAdmin = false,
+            Guid? callerOrganizationId = null);
 
         /// <summary>
         /// Lấy cấu hình cá nhân của người dùng (Múi giờ & Chế độ xem bản tin: dạng bảng/lịch)
         /// </summary>
-        Task<ApiResponse<UserPersonalSettingDto>> GetUserPersonalSettingAsync(Guid userId);
+        Task<ApiResponse<UserPersonalSettingDto>> GetUserPersonalSettingAsync(Guid userId, Guid? callerUserId = null);
 
         /// <summary>
         /// Cập nhật cấu hình cá nhân của người dùng
         /// </summary>
-        Task<ApiResponse<UserPersonalSettingDto>> UpdateUserPersonalSettingAsync(UserPersonalSettingDto dto);
+        Task<ApiResponse<UserPersonalSettingDto>> UpdateUserPersonalSettingAsync(UserPersonalSettingDto dto, Guid? callerUserId = null);
 
         /// <summary>
         /// Lấy danh sách múi giờ hỗ trợ

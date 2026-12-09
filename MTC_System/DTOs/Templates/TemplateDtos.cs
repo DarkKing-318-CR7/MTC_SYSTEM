@@ -18,6 +18,7 @@ public sealed class TemplateUpsertRequest
 public sealed class TemplateZoneUpsertRequest
 {
     public Guid? Id { get; set; }
+    public Guid? MediaId { get; set; }
     [Required, StringLength(100)] public string ZoneName { get; set; } = string.Empty;
     [Range(0, int.MaxValue)] public int X { get; set; }
     [Range(0, int.MaxValue)] public int Y { get; set; }
@@ -48,6 +49,7 @@ public sealed class TemplateZoneResponse
 {
     public Guid Id { get; set; }
     public string ZoneName { get; set; } = string.Empty;
+    public Guid? MediaId { get; set; }
     public int X { get; set; }
     public int Y { get; set; }
     public decimal WidthPercent { get; set; }

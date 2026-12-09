@@ -11,6 +11,7 @@ namespace MTC_System.Models
     public class TemplateZone : BaseEntity
     {
         public Guid TemplateId { get; set; }
+        public Guid? MediaId { get; set; }
         public string ZoneName { get; set; } = string.Empty;
 
         /// <summary>Tọa độ pixel vị trí zone trên màn hình</summary>

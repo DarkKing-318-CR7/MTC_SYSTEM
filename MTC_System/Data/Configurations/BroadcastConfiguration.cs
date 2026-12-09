@@ -10,6 +10,8 @@ namespace MTC_System.Data.Configurations
         public void Configure(EntityTypeBuilder<Broadcast> builder)
         {
             builder.HasKey(b => b.Id);
+            builder.Property(b => b.Status).IsConcurrencyToken();
+            builder.Property(b => b.UpdatedAt).IsConcurrencyToken();
 
             builder.Property(b => b.BroadcastCode).IsRequired().HasMaxLength(50);
             builder.HasIndex(b => b.BroadcastCode).IsUnique();
@@ -36,6 +38,11 @@ namespace MTC_System.Data.Configurations
                    .HasForeignKey(b => b.MediaId)
                    .OnDelete(DeleteBehavior.Restrict)
                    .IsRequired(false);
+
+            builder.HasOne<Template>()
+                   .WithMany()
+                   .HasForeignKey(b => b.TemplateId)
+                   .OnDelete(DeleteBehavior.Restrict);
 
             builder.HasOne<Playlist>()
                    .WithMany()

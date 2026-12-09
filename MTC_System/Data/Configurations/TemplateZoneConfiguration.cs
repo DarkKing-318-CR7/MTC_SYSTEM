@@ -15,6 +15,11 @@ namespace MTC_System.Data.Configurations
             builder.Property(z => z.WidthPercent).HasPrecision(5, 2);
             builder.Property(z => z.HeightPercent).HasPrecision(5, 2);
 
+            builder.HasOne<Media>()
+                   .WithMany()
+                   .HasForeignKey(zone => zone.MediaId)
+                   .OnDelete(DeleteBehavior.Restrict);
+
             // Khóa ngoại sang Templates
             builder.HasOne<Template>()
                    .WithMany(t => t.Zones)

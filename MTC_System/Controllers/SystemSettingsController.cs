@@ -1,5 +1,6 @@
 using System;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using MTC_System.Common;
 using MTC_System.DTOs;
@@ -12,6 +13,7 @@ namespace MTC_System.Controllers
     /// - Thiết lập hệ thống: Chỉ hiển thị ở cấp Tổ chức cao nhất và áp dụng cho toàn bộ tổ chức (Chế độ tạo bản tin & Múi giờ).
     /// - Cấu hình cá nhân: Múi giờ và Chế độ xem bản tin (dạng bảng/lịch).
     /// </summary>
+    [Authorize]
     [Route("api/[controller]")]
     [ApiController]
     public class SystemSettingsController : ControllerBase
@@ -23,6 +25,24 @@ namespace MTC_System.Controllers
             _settingService = settingService;
         }
 
+        private UserScopeContext GetSettingsUser()
+        {
+            var user = User.GetUserScope();
+            var isSystemAdmin = !user.OrganizationId.HasValue && !user.FacilityId.HasValue &&
+                (User.IsInRole("ADMINISTRATOR") || User.IsInRole("Administrator"));
+            return user with { IsSystemAdministrator = isSystemAdmin };
+        }
+
+        private Guid RequirePersonalSettingOwner(Guid? targetUserId = null)
+        {
+            var userId = GetSettingsUser().UserId
+                ?? throw DeviceModuleException.Unauthorized("Không xác định được danh tính người dùng hiện tại!");
+            if (targetUserId.HasValue && targetUserId.Value != userId)
+                throw DeviceModuleException.Forbidden("Bạn chỉ có quyền truy cập cấu hình cá nhân của chính mình!");
+
+            return userId;
+        }
+
         // =========================================================
         // DANH MỤC MÚI GIỜ
         // =========================================================
@@ -30,6 +50,7 @@ namespace MTC_System.Controllers
         /// <summary>
         /// Lấy danh sách múi giờ hỗ trợ để hiển thị trong dropdown chọn múi giờ
         /// </summary>
+        [AllowAnonymous]
         [HttpGet("timezones")]
         public async Task<IActionResult> GetTimezones()
         {
@@ -52,13 +73,14 @@ namespace MTC_System.Controllers
             Guid organizationId,
             [FromQuery] Guid? requestingFacilityId = null)
         {
-            var scope = User.GetUserScope();
-            Guid? effectiveFacilityId = requestingFacilityId ?? scope.FacilityId;
+            var scope = GetSettingsUser();
+            scope.ValidateScope(organizationId);
 
             var res = await _settingService.GetBroadcastSettingAsync(
                 organizationId,
-                effectiveFacilityId,
-                scope.IsSystemAdministrator);
+                scope.FacilityId ?? requestingFacilityId,
+                scope.IsSystemAdministrator,
+                scope.OrganizationId);
 
             if (!res.Success)
             {
@@ -78,19 +100,18 @@ namespace MTC_System.Controllers
         [HttpGet("system-setting")]
         public async Task<IActionResult> GetCurrentOrgSystemSetting([FromQuery] Guid? requestingFacilityId = null)
         {
-            var scope = User.GetUserScope();
+            var scope = GetSettingsUser();
             if (!scope.OrganizationId.HasValue && !scope.IsSystemAdministrator)
             {
                 return BadRequest(ApiResponse<OrganizationBroadcastSettingDto>.Fail("Không xác định được tổ chức của người dùng!"));
             }
 
             var orgId = scope.OrganizationId ?? Guid.Empty;
-            Guid? effectiveFacilityId = requestingFacilityId ?? scope.FacilityId;
-
             var res = await _settingService.GetBroadcastSettingAsync(
                 orgId,
-                effectiveFacilityId,
-                scope.IsSystemAdministrator);
+                scope.FacilityId ?? requestingFacilityId,
+                scope.IsSystemAdministrator,
+                scope.OrganizationId);
 
             if (!res.Success)
             {
@@ -115,14 +136,15 @@ namespace MTC_System.Controllers
             [FromBody] OrganizationBroadcastSettingDto dto,
             [FromQuery] Guid? requestingFacilityId = null)
         {
-            var scope = User.GetUserScope();
-            Guid? effectiveFacilityId = requestingFacilityId ?? scope.FacilityId;
+            var scope = GetSettingsUser();
+            scope.ValidateScope(organizationId);
 
             var res = await _settingService.UpdateBroadcastSettingAsync(
                 organizationId,
                 dto,
-                effectiveFacilityId,
-                scope.IsSystemAdministrator);
+                scope.FacilityId ?? requestingFacilityId,
+                scope.IsSystemAdministrator,
+                scope.OrganizationId);
 
             if (!res.Success)
             {
@@ -144,7 +166,7 @@ namespace MTC_System.Controllers
             [FromBody] OrganizationBroadcastSettingDto dto,
             [FromQuery] Guid? requestingFacilityId = null)
         {
-            var scope = User.GetUserScope();
+            var scope = GetSettingsUser();
             if (!scope.OrganizationId.HasValue && !scope.IsSystemAdministrator)
             {
                 return BadRequest(ApiResponse<OrganizationBroadcastSettingDto>.Fail("Không xác định được tổ chức của người dùng!"));
@@ -154,13 +176,14 @@ namespace MTC_System.Controllers
                 ? dto.OrganizationId
                 : (scope.OrganizationId ?? Guid.Empty);
 
-            Guid? effectiveFacilityId = requestingFacilityId ?? scope.FacilityId;
+            scope.ValidateScope(orgId);
 
             var res = await _settingService.UpdateBroadcastSettingAsync(
                 orgId,
                 dto,
-                effectiveFacilityId,
-                scope.IsSystemAdministrator);
+                scope.FacilityId ?? requestingFacilityId,
+                scope.IsSystemAdministrator,
+                scope.OrganizationId);
 
             if (!res.Success)
             {
@@ -180,7 +203,9 @@ namespace MTC_System.Controllers
         [HttpGet("organization/{organizationId}")]
         public async Task<IActionResult> GetByOrganization(Guid organizationId)
         {
-            var res = await _settingService.GetByOrganizationAsync(organizationId);
+            var scope = GetSettingsUser();
+            scope.ValidateScope(organizationId);
+            var res = await _settingService.GetByOrganizationAsync(organizationId, scope.OrganizationId, scope.IsSystemAdministrator);
             return Ok(res);
         }
 
@@ -195,13 +220,8 @@ namespace MTC_System.Controllers
         [HttpGet("user/me")]
         public async Task<IActionResult> GetCurrentUserPersonalSetting()
         {
-            var scope = User.GetUserScope();
-            if (!scope.UserId.HasValue)
-            {
-                return BadRequest(ApiResponse<UserPersonalSettingDto>.Fail("Không xác định được danh tính người dùng hiện tại!"));
-            }
-
-            var res = await _settingService.GetUserPersonalSettingAsync(scope.UserId.Value);
+            var userId = RequirePersonalSettingOwner();
+            var res = await _settingService.GetUserPersonalSettingAsync(userId, userId);
             if (!res.Success) return NotFound(res);
             return Ok(res);
         }
@@ -213,29 +233,19 @@ namespace MTC_System.Controllers
         [HttpPut("user/me")]
         public async Task<IActionResult> UpdateCurrentUserPersonalSetting([FromBody] UpdatePersonalSettingRequestDto req)
         {
-            var scope = User.GetUserScope();
-            if (!scope.UserId.HasValue)
-            {
-                return BadRequest(ApiResponse<UserPersonalSettingDto>.Fail("Không xác định được danh tính người dùng hiện tại!"));
-            }
-
-            var currentSetting = await _settingService.GetUserPersonalSettingAsync(scope.UserId.Value);
-            var targetTimezone = !string.IsNullOrWhiteSpace(req.Timezone)
-                ? req.Timezone
-                : (currentSetting.Data?.Timezone ?? "SE Asia Standard Time");
-
+            var userId = RequirePersonalSettingOwner();
+            var currentSetting = await _settingService.GetUserPersonalSettingAsync(userId, userId);
             var targetViewMode = !string.IsNullOrWhiteSpace(req.BroadcastViewMode)
                 ? req.BroadcastViewMode
                 : (currentSetting.Data?.BroadcastViewMode ?? "Table");
 
             var updateDto = new UserPersonalSettingDto
             {
-                UserId = scope.UserId.Value,
-                Timezone = targetTimezone,
+                UserId = userId,
                 BroadcastViewMode = targetViewMode
             };
 
-            var res = await _settingService.UpdateUserPersonalSettingAsync(updateDto);
+            var res = await _settingService.UpdateUserPersonalSettingAsync(updateDto, userId);
             if (!res.Success) return BadRequest(res);
             return Ok(res);
         }
@@ -246,7 +256,8 @@ namespace MTC_System.Controllers
         [HttpGet("user/{userId}")]
         public async Task<IActionResult> GetUserPersonalSetting(Guid userId)
         {
-            var res = await _settingService.GetUserPersonalSettingAsync(userId);
+            var callerUserId = RequirePersonalSettingOwner(userId);
+            var res = await _settingService.GetUserPersonalSettingAsync(userId, callerUserId);
             if (!res.Success) return NotFound(res);
             return Ok(res);
         }
@@ -257,7 +268,8 @@ namespace MTC_System.Controllers
         [HttpPut("user")]
         public async Task<IActionResult> UpdateUserPersonalSetting([FromBody] UserPersonalSettingDto dto)
         {
-            var res = await _settingService.UpdateUserPersonalSettingAsync(dto);
+            var callerUserId = RequirePersonalSettingOwner(dto.UserId);
+            var res = await _settingService.UpdateUserPersonalSettingAsync(dto, callerUserId);
             if (!res.Success) return BadRequest(res);
             return Ok(res);
         }
@@ -268,15 +280,12 @@ namespace MTC_System.Controllers
         [HttpPut("user/{userId}")]
         public async Task<IActionResult> UpdateUserPersonalSettingById(Guid userId, [FromBody] UpdatePersonalSettingRequestDto req)
         {
-            var currentSetting = await _settingService.GetUserPersonalSettingAsync(userId);
+            var callerUserId = RequirePersonalSettingOwner(userId);
+            var currentSetting = await _settingService.GetUserPersonalSettingAsync(userId, callerUserId);
             if (!currentSetting.Success)
             {
                 return NotFound(currentSetting);
             }
-
-            var targetTimezone = !string.IsNullOrWhiteSpace(req.Timezone)
-                ? req.Timezone
-                : (currentSetting.Data?.Timezone ?? "SE Asia Standard Time");
 
             var targetViewMode = !string.IsNullOrWhiteSpace(req.BroadcastViewMode)
                 ? req.BroadcastViewMode
@@ -285,11 +294,10 @@ namespace MTC_System.Controllers
             var updateDto = new UserPersonalSettingDto
             {
                 UserId = userId,
-                Timezone = targetTimezone,
                 BroadcastViewMode = targetViewMode
             };
 
-            var res = await _settingService.UpdateUserPersonalSettingAsync(updateDto);
+            var res = await _settingService.UpdateUserPersonalSettingAsync(updateDto, callerUserId);
             if (!res.Success) return BadRequest(res);
             return Ok(res);
         }
